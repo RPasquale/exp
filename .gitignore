@@ -1,0 +1,164 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+**/*.egg-info/
+MANIFEST
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+.UV_ENV/
+
+# PyTorch / ML
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.h5
+*.hdf5
+*.pb
+*.onnx
+*.tflite
+*.pkl
+*.pickle
+*.joblib
+
+# Data files (datasets, cache, etc.)
+*.csv
+*.tsv
+*.json
+*.jsonl
+*.yaml
+*.yml
+*.parquet
+*.arrow
+data/
+datasets/
+*.data
+*.cache
+.cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Allow config files
+!pyproject.toml
+!setup.cfg
+!*.config.yaml
+!*.config.yml
+
+# Experiment outputs
+outputs/
+results/
+runs/
+logs/
+*.log
+wandb/
+*.wandb
+mlruns/
+tensorboard/
+tb_logs/
+checkpoints/
+saves/
+models/
+experiments/**/runs/
+experiments/**/outputs/
+experiments/**/checkpoints/
+experiments/**/data/
+experiments/**/logs/
+experiments/**/plots/
+experiments/**/ablations/
+
+# Secrets and environment
+.env
+.envrc
+.env.local
+.env.*.local
+*.key
+*.pem
+secrets/
+credentials/
+config/secrets.json
+*.secret
+
+# IDE / Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.sublime-project
+*.sublime-workspace
+.spyderproject
+.spyproject
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# Documentation builds
+docs/_build/
+site/
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.backup
+*.swp
+*.orig
+
+# Large text files (often datasets)
+# Allow README and small docs, but ignore large data files
+*.txt
+**/tiny_shakespeare.txt
+!README*.txt
+!LICENSE*.txt
+!CHANGELOG*.txt
+
+# But keep small config files
+!pyproject.toml
+!setup.py
+!setup.cfg
+!tox.ini
+!pytest.ini
+
