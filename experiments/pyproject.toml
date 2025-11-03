@@ -1,0 +1,12 @@
+[project]
+name = "attn-experiments"
+version = "0.1.0"
+description = "Tiny Shakespeare Transformer experiments with Muon, GRPO, and Bayesian optimization"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.5",
+  "datasets>=2.16.0",
+  "matplotlib>=3.7.0",
+]
+
+

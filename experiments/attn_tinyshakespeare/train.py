@@ -1,0 +1,360 @@
+import os
+from typing import Dict, Optional, Callable, List, Sequence, Union
+
+import torch
+import torch.nn as nn
+
+from .model import TinyShakespeareTransformer
+from .data import load_tiny_shakespeare, CharTokenizer, make_splits
+from .grpo_trainer import GRPOTrainerLM, GRPOConfig
+from .optim_utils import muon_param_groups
+from .reward_metrics import (
+    create_bleu_reward_fn, create_rouge_reward_fn, create_perplexity_reward_fn,
+    create_length_reward_fn, create_diversity_reward_fn, create_distinct_n_reward_fn,
+    create_meteor_reward_fn, create_cider_reward_fn
+)
+
+
+def get_device() -> torch.device:
+    """Get best available device (MPS > CUDA > CPU)"""
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    elif torch.cuda.is_available():
+        return torch.device("cuda")
+    else:
+        return torch.device("cpu")
+
+
+def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size: int, device: torch.device,
+               muon_opt, adamw_opt, max_steps: int, eval_cb=None,
+               grpo_trainer: Optional[GRPOTrainerLM] = None,
+               use_grpo: bool = False, grpo_interval: int = 5, grpo_weight: float = 0.5,
+               tokenizer=None, grpo_metrics: Optional[Sequence[str]] = None,
+               use_multi_token: bool = True, multi_token_steps: Optional[List[int]] = None,
+               grpo_generation_length: Optional[int] = None):
+    """
+    Training loop with optional GRPO updates.
+    
+    Args:
+        grpo_trainer: GRPO trainer instance (if None, only cross-entropy)
+        use_grpo: Whether to use GRPO updates
+        grpo_interval: Do GRPO update every N steps
+        grpo_weight: Weight for GRPO loss when combined (1.0 = only GRPO, 0.0 = only CE)
+    """
+    model.train()
+    log = []
+    
+    def compute_reward_fn(tokenizer: CharTokenizer) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+        """Default reward: mean log-probability of generated tokens."""
+        def reward_fn(input_ids: torch.Tensor, generated_ids: torch.Tensor) -> torch.Tensor:
+            """
+            Simple reward: length-normalized log probability of continuation being coherent.
+            In practice, this could be:
+            - Quality score from a reward model
+            - Task-specific metric
+            - Perplexity-based reward
+            - Human preference score
+            """
+            # For now: simple length-normalized reward (can be replaced with better metrics)
+            B = input_ids.size(0)
+            # Combine input and generated
+            full_seq = torch.cat([input_ids, generated_ids], dim=1).to(device)
+            gen_len = generated_ids.size(1)
+            if gen_len == 0:
+                return torch.zeros(B, device=device)
+            max_ctx = getattr(model, "block_size", full_seq.size(1))
+            if full_seq.size(1) > max_ctx:
+                full_seq = full_seq[:, -max_ctx:]
+            # Compute log probability under current policy (as proxy for quality)
+            with torch.no_grad():
+                logits, _ = model(full_seq, None)
+                # Use average log probability of generated portion as reward
+                gen_logits = logits[:, -gen_len:, :]  # [B, gen_len, V]
+                log_probs = torch.log_softmax(gen_logits, dim=-1)
+                gen_tokens = generated_ids[:, -gen_len:].to(device)
+                token_log_probs = log_probs.gather(2, gen_tokens.unsqueeze(-1)).squeeze(-1)  # [B, gen_len]
+                reward = token_log_probs.mean(dim=-1)  # [B]
+            return reward
+        return reward_fn
+    
+    default_reward_fn = compute_reward_fn(tokenizer)
+    reward_fn_cache: Dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = {
+        "default": default_reward_fn,
+        "logprob": default_reward_fn,
+    }
+    
+    for step in range(1, max_steps + 1):
+        x, y = get_batch(train_ids, batch_size, device)
+        total_loss = 0.0
+        loss_components = {}
+        
+        # Multi-token prediction CE loss (supervised learning on ground truth)
+        # This predicts tokens at multiple future positions to learn better sequence representations
+        if grpo_weight < 1.0:
+            if use_multi_token:
+                # Multi-token prediction: predict 1, 2, 4, 8 steps ahead
+                steps = multi_token_steps or [1, 2, 4, 8]
+                logits, ce_loss = model(x, y, multi_token=True, prediction_steps=steps)
+                ce_val = float(ce_loss.item())
+                loss_components["ce_multi"] = ce_val
+                loss_components["ce"] = ce_val
+            else:
+                # Standard next-token prediction
+                logits, ce_loss = model(x, y, multi_token=False)
+                loss_components["ce"] = float(ce_loss.item())
+            
+            ce_loss_scaled = (1.0 - grpo_weight) * ce_loss
+            total_loss = total_loss + ce_loss_scaled
+        else:
+            # Only GRPO, but still need forward pass
+            logits, _ = model(x, None)
+        
+        # GRPO update (reinforcement learning on generations)
+        # Uses the SAME sequences as CE loss, but optimizes for reward metrics
+        if use_grpo and grpo_trainer is not None and step % grpo_interval == 0:
+            metrics_to_use = list(grpo_metrics) if grpo_metrics else []
+            if not metrics_to_use:
+                metrics_to_use = ["logprob"]
+
+            def resolve_reward_fn(metric_name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+                key = metric_name.lower()
+                if key in reward_fn_cache:
+                    return reward_fn_cache[key]
+                if key == "bleu":
+                    reward_fn_cache[key] = create_perplexity_reward_fn(model, weight=-1.0)
+                elif key == "rouge":
+                    reward_fn_cache[key] = create_perplexity_reward_fn(model, weight=-1.0)
+                elif key == "perplexity":
+                    reward_fn_cache[key] = create_perplexity_reward_fn(model, weight=-1.0)
+                elif key == "length":
+                    reward_fn_cache[key] = create_length_reward_fn(target_length=None, weight=1.0)
+                elif key == "diversity":
+                    reward_fn_cache[key] = create_diversity_reward_fn(weight=1.0)
+                elif key == "distinct":
+                    reward_fn_cache[key] = create_distinct_n_reward_fn(n=2, weight=1.0)
+                else:
+                    print(f"[Train] Warning: Unknown GRPO metric '{metric_name}', falling back to logprob reward.")
+                    reward_fn_cache[key] = default_reward_fn
+                return reward_fn_cache[key]
+            
+            # Generate continuation equal to current sequence length
+            # This ensures GRPO optimizes the same sequence length as multi-token CE
+            # The model learns from CE (ground truth) and then optimizes via GRPO (rewards)
+            gen_len = int(x.size(1))
+            if grpo_generation_length is not None:
+                gen_len = min(gen_len, grpo_generation_length)
+            gen_len = max(1, gen_len)
+            if step % (grpo_interval * 10) == 0:  # Print every 10 GRPO steps
+                print(f"[Train] Step {step}: Running GRPO with gen_len={gen_len} across metrics {metrics_to_use}", flush=True)
+            
+            per_metric_weight = grpo_weight / max(1, len(metrics_to_use))
+            total_grpo_loss_value = 0.0
+            aggregated_reward_mean = 0.0
+            aggregated_reward_std = 0.0
+            tracked_rewards = 0
+
+            for metric_name in metrics_to_use:
+                reward_fn = resolve_reward_fn(metric_name)
+                try:
+                    grpo_loss_tensor, grpo_stats = grpo_trainer.step(x, reward_fn, generation_length=gen_len)
+                    total_loss = total_loss + per_metric_weight * grpo_loss_tensor
+                    loss_float = float(grpo_loss_tensor.detach().item())
+                    loss_components[f"grpo_loss_{metric_name}"] = loss_float
+                    for stat_key, stat_val in grpo_stats.items():
+                        loss_components[f"grpo_{metric_name}_{stat_key}"] = stat_val
+                    total_grpo_loss_value += per_metric_weight * loss_float
+                    if "reward_mean" in grpo_stats:
+                        aggregated_reward_mean += per_metric_weight * grpo_stats["reward_mean"]
+                    if "reward_std" in grpo_stats:
+                        aggregated_reward_std += per_metric_weight * grpo_stats["reward_std"]
+                    tracked_rewards += 1
+                except Exception as e:
+                    print(f"[Train] GRPO step failed for metric '{metric_name}' at step {step}: {e}")
+                    loss_components[f"grpo_{metric_name}_error"] = str(e)
+            
+            if metrics_to_use:
+                loss_components["grpo_metrics_active"] = metrics_to_use
+                loss_components["grpo_loss"] = total_grpo_loss_value
+            if tracked_rewards > 0:
+                loss_components["grpo_reward_mean"] = aggregated_reward_mean
+                loss_components["grpo_reward_std"] = aggregated_reward_std
+        
+        # Backward pass (if we have any loss)
+        if total_loss != 0.0:
+            if muon_opt is not None:
+                muon_opt.zero_grad(set_to_none=True)
+            if adamw_opt is not None:
+                adamw_opt.zero_grad(set_to_none=True)
+            
+            total_loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            
+            if muon_opt is not None:
+                muon_opt.step()
+            if adamw_opt is not None:
+                adamw_opt.step()
+        
+        # Logging
+        train_loss = loss_components.get("ce", 0.0)
+        if eval_cb is not None:
+            maybe = eval_cb(step, train_loss, loss_components)
+            if maybe is not None:
+                log.append(maybe)
+    
+    return log
+
+
+@torch.no_grad()
+def evaluate(model: nn.Module, get_batch, val_ids: torch.Tensor, batch_size: int, device: torch.device, iters: int = 50) -> float:
+    model.eval()
+    losses = []
+    for _ in range(iters):
+        x, y = get_batch(val_ids, batch_size, device)
+        _, loss = model(x, y)
+        losses.append(float(loss.item()))
+    return sum(losses) / max(1, len(losses))
+
+
+def setup_optimizers(model: nn.Module, lr: float, weight_decay: float = 0.1):
+    muon, adamw = muon_param_groups(model, lr=lr, wd=weight_decay,
+                                    momentum=0.95, nesterov=True,
+                                    ns_coeff=(3.4445, -4.775, 2.0315),
+                                    eps=1e-7, ns_steps=5,
+                                    adjust="match_rms_adamw")
+    return muon, adamw
+
+
+def train_run(output_dir: str,
+              block_size: int = 256,
+              embed_dim: int = 256,
+              depth: int = 6,
+              num_heads: int = 8,
+              dropout: float = 0.1,
+              batch_size: int = 64,
+              lr: float = 3e-4,
+              max_steps: int = 1000,
+              eval_interval: int = 100,
+              use_grpo: bool = False,
+              grpo_weight: float = 0.3,
+              grpo_interval: int = 5,
+              grpo_group_M: int = 4,
+              grpo_beta_kl: float = 0.05,
+              grpo_generation_length: Optional[int] = None,
+              grpo_metrics: Optional[Union[str, Sequence[str]]] = None,
+              use_multi_token: bool = True,  # Enable multi-token prediction for CE
+              multi_token_steps: Optional[List[int]] = None,  # [1, 2, 4, 8] for multi-token prediction
+              device: Optional[torch.device] = None) -> Dict[str, float]:
+    if device is None:
+        device = get_device()
+    
+    metrics_list: List[str] = []
+    if grpo_metrics is not None:
+        if isinstance(grpo_metrics, str):
+            metrics_list = [grpo_metrics]
+        else:
+            metrics_list = [str(m) for m in grpo_metrics if m is not None]
+    metrics_list = [m for m in metrics_list if m]
+    
+    print(f"\n{'='*60}")
+    print(f"[Train] Starting training run")
+    print(f"[Train] Config: block_size={block_size}, embed_dim={embed_dim}, depth={depth}, heads={num_heads}")
+    print(f"[Train] Training: batch_size={batch_size}, lr={lr:.2e}, dropout={dropout:.3f}, max_steps={max_steps}")
+    print(f"[Train] Device: {device}")
+    print(f"[Train] GRPO: enabled={use_grpo}, weight={grpo_weight:.2f}, interval={grpo_interval}, M={grpo_group_M}")
+    if use_grpo:
+        metrics_display = ", ".join(metrics_list) if metrics_list else "logprob"
+        print(f"[Train] GRPO metrics: {metrics_display}")
+        if grpo_generation_length is not None:
+            print(f"[Train] GRPO generation length cap: {grpo_generation_length}")
+    if use_multi_token:
+        steps = multi_token_steps or [1, 2, 4, 8]
+        print(f"[Train] Multi-token prediction: enabled with steps {steps}")
+    print(f"{'='*60}\n")
+    
+    os.makedirs(output_dir, exist_ok=True)
+    text_all, text_test = load_tiny_shakespeare(os.path.join(output_dir, "data"))
+    tokenizer = CharTokenizer(text_all + text_test)
+    print(f"[Train] Vocabulary size: {tokenizer.vocab_size}")
+    
+    encoded_all = tokenizer.encode(text_all)
+    train_ids, val_ids, get_batch = make_splits(encoded_all, block_size)
+    print(f"[Train] Train tokens: {len(train_ids):,}, Val tokens: {len(val_ids):,}")
+
+    model = TinyShakespeareTransformer(
+        vocab_size=tokenizer.vocab_size,
+        block_size=block_size,
+        embed_dim=embed_dim,
+        depth=depth,
+        num_heads=num_heads,
+        dropout=dropout,
+    ).to(device)
+    
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"[Train] Model parameters: {n_params:,} ({n_params/1e6:.2f}M)")
+
+    muon, adamw = setup_optimizers(model, lr=lr, weight_decay=0.1)
+    print(f"[Train] Optimizers: Muon={muon is not None}, AdamW={adamw is not None}")
+    
+    # Setup GRPO trainer if enabled
+    grpo_trainer = None
+    reference_model = None
+    if use_grpo:
+        # Create a frozen reference copy of the policy
+        reference_model = TinyShakespeareTransformer(
+            vocab_size=tokenizer.vocab_size,
+            block_size=block_size,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            dropout=dropout,
+        ).to(device)
+        reference_model.load_state_dict(model.state_dict())
+        for p in reference_model.parameters():
+            p.requires_grad_(False)
+        
+        grpo_cfg = GRPOConfig(
+            group_M=grpo_group_M,
+            beta_kl=grpo_beta_kl,
+            max_grad_norm=1.0,
+            temperature=1.0,
+        )
+        grpo_trainer = GRPOTrainerLM(model, reference_model, grpo_cfg, muon, adamw)
+        print(f"[Train] GRPO trainer initialized with M={grpo_group_M} candidates per input")
+    
+    print(f"[Train] Starting training loop...\n")
+    
+    best_val = float("inf")
+    def eval_cb(step: int, train_loss: float, loss_components: Dict[str, float]):
+        nonlocal best_val
+        loss_str = f"ce={loss_components.get('ce', 0):.4f}"
+        if any(k.startswith('grpo_') for k in loss_components):
+            grpo_loss = loss_components.get('grpo_loss', 0)
+            grpo_rew = loss_components.get('grpo_reward_mean', 0)
+            grpo_rew_std = loss_components.get('grpo_reward_std', 0)
+            loss_str += f" | grpo={grpo_loss:.4f} | reward={grpo_rew:.4f}±{grpo_rew_std:.4f}"
+        
+        if step % eval_interval == 0:
+            val_loss = evaluate(model, get_batch, val_ids, batch_size, device, iters=50)
+            is_best = val_loss < best_val
+            if is_best:
+                best_val = val_loss
+                torch.save({
+                    "model": model.state_dict(),
+                    "tokenizer": {"stoi": tokenizer.stoi, "itos": tokenizer.itos},
+                    "config": {"block_size": block_size, "embed_dim": embed_dim, "depth": depth, "num_heads": num_heads}
+                }, os.path.join(output_dir, "best.pt"))
+            print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} {'(NEW BEST!)' if is_best else ''}")
+            return (step, train_loss, val_loss)
+        elif step % 50 == 0:
+            print(f"[Train] Step {step:5d}/{max_steps} | {loss_str}")
+        return None
+
+    log = train_loop(
+        model, get_batch, train_ids, batch_size, device, muon, adamw, max_steps=max_steps,
+        eval_cb=eval_cb, grpo_trainer=grpo_trainer, use_grpo=use_grpo,
+        grpo_interval=grpo_interval, grpo_weight=grpo_weight, tokenizer=tokenizer,
+        grpo_metrics=metrics_list, use_multi_token=use_multi_token,
+        multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length
+    )
+    print(f"\n[Train] Training complete! Best val loss: {best_val:.4f}\n")
+    return {"best_val": best_val, "final_step": max_steps, "log": log}

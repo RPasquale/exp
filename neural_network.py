@@ -1,0 +1,90 @@
+import os
+import argparse
+
+from experiments.attn_tinyshakespeare.train import train_run, get_device
+from experiments.attn_tinyshakespeare.sweep import run_sweep
+from experiments.attn_tinyshakespeare.viz import plot_training_log
+from experiments.attn_tinyshakespeare.mixture_training import (
+    create_mixture_trainer, train_with_mixture, MixtureConfig, ExpertConfig
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train Transformer on Tiny Shakespeare with Muon optimizer")
+    parser.add_argument("--out", type=str, default="/Users/robbiepasquale/dev/exp/experiments/attn_tinyshakespeare/run")
+    parser.add_argument("--block_size", type=int, default=256)
+    parser.add_argument("--embed_dim", type=int, default=256)
+    parser.add_argument("--depth", type=int, default=6)
+    parser.add_argument("--heads", type=int, default=8)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--max_steps", type=int, default=1000)
+    parser.add_argument("--eval_interval", type=int, default=100)
+    parser.add_argument("--sweep", action="store_true", help="Run Bayesian sweep over lr and dropout")
+    parser.add_argument("--use_grpo", action="store_true", help="Enable GRPO training with candidate generation")
+    parser.add_argument("--grpo_weight", type=float, default=0.3, help="Weight for GRPO loss (0.0-1.0)")
+    parser.add_argument("--grpo_interval", type=int, default=5, help="Do GRPO update every N steps")
+    parser.add_argument("--grpo_M", type=int, default=4, help="Number of candidate generations per input")
+    parser.add_argument("--grpo_beta_kl", type=float, default=0.05, help="KL penalty weight to reference policy")
+    parser.add_argument("--use_mixture", action="store_true", help="Enable mixture of GRPO experts")
+    parser.add_argument("--mixture_experts", type=str, nargs="+", 
+                       default=["bleu", "rouge", "perplexity"],
+                       help="List of expert metric types (bleu, rouge, perplexity, length, diversity)")
+    parser.add_argument("--routing_method", type=str, default="distribution_match",
+                       choices=["distribution_match", "learned", "uniform", "weighted"],
+                       help="Routing method for mixture of experts")
+    args = parser.parse_args()
+
+    print(f"\n{'#'*60}")
+    print(f"# Tiny Shakespeare Transformer Training")
+    print(f"# Output directory: {args.out}")
+    print(f"{'#'*60}\n")
+
+    os.makedirs(args.out, exist_ok=True)
+
+    if args.sweep:
+        print("[Main] Running Bayesian Optimization sweep mode\n")
+        base_cfg = {
+            "block_size": args.block_size,
+            "embed_dim": args.embed_dim,
+            "depth": args.depth,
+            "num_heads": args.heads,
+            "batch_size": args.batch_size,
+            "max_steps": args.max_steps,
+            "eval_interval": args.eval_interval,
+        }
+        best_params, best_obj = run_sweep(args.out, base_cfg, n_init=4, n_iter=6)
+        print(f"\n[Main] Sweep complete. Best params: {best_params}")
+        print(f"[Main] Best validation loss: {best_obj:.4f}")
+        print(f"[Main] Running final training with best parameters...\n")
+        result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
+                           num_heads=args.heads, dropout=best_params["dropout"], lr=best_params["lr"],
+                           batch_size=args.batch_size, max_steps=args.max_steps, eval_interval=args.eval_interval,
+                           use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
+                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl)
+    else:
+        print("[Main] Running single training run\n")
+        result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
+                           num_heads=args.heads, dropout=args.dropout, lr=args.lr, batch_size=args.batch_size,
+                           max_steps=args.max_steps, eval_interval=args.eval_interval,
+                           use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
+                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl)
+
+    log = result.get("log", [])
+    plot_path = os.path.join(args.out, "plots", "loss.png")
+    plot_training_log(log, plot_path)
+    print(f"\n[Main] Final results:")
+    print(f"  Best validation loss: {result.get('best_val'):.4f}")
+    print(f"  Training steps completed: {result.get('final_step')}")
+    if log:
+        print(f"  Evaluations logged: {len(log)}")
+    if os.path.exists(plot_path):
+        print(f"  Loss plot saved to: {plot_path}")
+    print()
+
+
+if __name__ == "__main__":
+    main()
+
+
