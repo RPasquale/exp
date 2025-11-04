@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from .model import TinyShakespeareTransformer
+from .kimi_linear import KimiLinearTransformer
 from .data import load_tiny_shakespeare, CharTokenizer, make_splits
 from .grpo_trainer import GRPOTrainerLM, GRPOConfig
 from .optim_utils import muon_param_groups
@@ -26,7 +27,7 @@ def get_device() -> torch.device:
 
 
 def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size: int, device: torch.device,
-               muon_opt, adamw_opt, max_steps: int, eval_cb=None,
+               muon_opt, adamw_opt, max_steps: int, eval_cb=None, eval_interval: int = 100,
                grpo_trainer: Optional[GRPOTrainerLM] = None,
                use_grpo: bool = False, grpo_interval: int = 5, grpo_weight: float = 0.5,
                tokenizer=None, grpo_metrics: Optional[Sequence[str]] = None,
@@ -98,6 +99,8 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
                 ce_val = float(ce_loss.item())
                 loss_components["ce_multi"] = ce_val
                 loss_components["ce"] = ce_val
+                # Store multi-token steps for logging
+                loss_components["multi_token_steps"] = steps
             else:
                 # Standard next-token prediction
                 logits, ce_loss = model(x, y, multi_token=False)
@@ -147,16 +150,63 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
             if step % (grpo_interval * 10) == 0:  # Print every 10 GRPO steps
                 print(f"[Train] Step {step}: Running GRPO with gen_len={gen_len} across metrics {metrics_to_use}", flush=True)
             
-            per_metric_weight = grpo_weight / max(1, len(metrics_to_use))
+            # Initialize GRPO tracking variables (fixes UnboundLocalError)
+            per_metric_weight = grpo_weight / max(1, len(metrics_to_use)) if metrics_to_use else 0.0
             total_grpo_loss_value = 0.0
             aggregated_reward_mean = 0.0
             aggregated_reward_std = 0.0
             tracked_rewards = 0
-
-            for metric_name in metrics_to_use:
-                reward_fn = resolve_reward_fn(metric_name)
-                try:
-                    grpo_loss_tensor, grpo_stats = grpo_trainer.step(x, reward_fn, generation_length=gen_len)
+            
+            # MEMORY OPTIMIZATION: Generate candidates ONCE, compute all metrics on same generations
+            try:
+                # Clear cache before GRPO
+                if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+                elif torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                
+                # Generate candidates once (this is the expensive part)
+                all_generated, all_logprobs_cur, all_logprobs_ref = grpo_trainer.generate_candidates(
+                    x, generation_length=gen_len
+                )
+                
+                # Compute rewards for all metrics on the same generations
+                all_rewards = {}  # metric_name -> [B, M] tensor
+                for metric_name in metrics_to_use:
+                    reward_fn = resolve_reward_fn(metric_name)
+                    B, M, gen_len_gen = all_generated.size()
+                    rewards = []
+                    
+                    for b in range(B):
+                        input_b = x[b:b+1]  # Already on device
+                        rewards_b = []
+                        for m in range(M):
+                            gen_bm = all_generated[b, m].to(x.device)  # Move to device for reward computation
+                            try:
+                                r = reward_fn(input_b, gen_bm.unsqueeze(0))
+                                if isinstance(r, torch.Tensor):
+                                    r = r.reshape(-1)
+                                    if r.numel() > 0:
+                                        r = r[0].item()
+                                    else:
+                                        r = 0.0
+                                else:
+                                    r = float(r)
+                                rewards_b.append(r)
+                            except Exception as e:
+                                print(f"[Train] Reward computation failed for metric '{metric_name}': {e}")
+                                rewards_b.append(0.0)
+                        rewards.append(rewards_b)
+                    
+                    all_rewards[metric_name] = torch.tensor(rewards, device=x.device, dtype=torch.float32)
+                
+                # Compute GRPO loss for each metric (cheap - just tensor ops)
+                for metric_name in metrics_to_use:
+                    rewards = all_rewards[metric_name]
+                    grpo_loss_tensor, grpo_stats = grpo_trainer.compute_loss_from_candidates(
+                        x, all_generated, all_logprobs_cur, all_logprobs_ref, rewards
+                    )
+                    
                     total_loss = total_loss + per_metric_weight * grpo_loss_tensor
                     loss_float = float(grpo_loss_tensor.detach().item())
                     loss_components[f"grpo_loss_{metric_name}"] = loss_float
@@ -168,9 +218,16 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
                     if "reward_std" in grpo_stats:
                         aggregated_reward_std += per_metric_weight * grpo_stats["reward_std"]
                     tracked_rewards += 1
-                except Exception as e:
-                    print(f"[Train] GRPO step failed for metric '{metric_name}' at step {step}: {e}")
-                    loss_components[f"grpo_{metric_name}_error"] = str(e)
+                
+                # Clear cache after GRPO
+                if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+                    torch.mps.empty_cache()
+                elif torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    
+            except Exception as e:
+                print(f"[Train] GRPO step failed at step {step}: {e}")
+                loss_components["grpo_error"] = str(e)
             
             if metrics_to_use:
                 loss_components["grpo_metrics_active"] = metrics_to_use
@@ -200,6 +257,10 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
             maybe = eval_cb(step, train_loss, loss_components)
             if maybe is not None:
                 log.append(maybe)
+            # Check if early stopping was triggered (callback returned None to signal stop)
+            if maybe is None and step % eval_interval == 0:
+                print(f"[Train] Training stopped early at step {step}")
+                break
     
     return log
 
@@ -234,6 +295,7 @@ def train_run(output_dir: str,
               lr: float = 3e-4,
               max_steps: int = 1000,
               eval_interval: int = 100,
+              early_stopping_patience: Optional[int] = None,  # None = no early stopping, int = patience in evaluations
               use_grpo: bool = False,
               grpo_weight: float = 0.3,
               grpo_interval: int = 5,
@@ -243,6 +305,8 @@ def train_run(output_dir: str,
               grpo_metrics: Optional[Union[str, Sequence[str]]] = None,
               use_multi_token: bool = True,  # Enable multi-token prediction for CE
               multi_token_steps: Optional[List[int]] = None,  # [1, 2, 4, 8] for multi-token prediction
+              use_kimi_linear: bool = False,  # Use Kimi Linear architecture instead of standard attention
+              kda_ratio: int = 3,  # KDA:MLA ratio (default 3:1)
               device: Optional[torch.device] = None) -> Dict[str, float]:
     if device is None:
         device = get_device()
@@ -258,6 +322,9 @@ def train_run(output_dir: str,
     print(f"\n{'='*60}")
     print(f"[Train] Starting training run")
     print(f"[Train] Config: block_size={block_size}, embed_dim={embed_dim}, depth={depth}, heads={num_heads}")
+    print(f"[Train] Architecture: {'Kimi Linear (KDA)' if use_kimi_linear else 'Standard Transformer'}")
+    if use_kimi_linear:
+        print(f"[Train] KDA:MLA ratio: {kda_ratio}:1")
     print(f"[Train] Training: batch_size={batch_size}, lr={lr:.2e}, dropout={dropout:.3f}, max_steps={max_steps}")
     print(f"[Train] Device: {device}")
     print(f"[Train] GRPO: enabled={use_grpo}, weight={grpo_weight:.2f}, interval={grpo_interval}, M={grpo_group_M}")
@@ -280,14 +347,25 @@ def train_run(output_dir: str,
     train_ids, val_ids, get_batch = make_splits(encoded_all, block_size)
     print(f"[Train] Train tokens: {len(train_ids):,}, Val tokens: {len(val_ids):,}")
 
-    model = TinyShakespeareTransformer(
-        vocab_size=tokenizer.vocab_size,
-        block_size=block_size,
-        embed_dim=embed_dim,
-        depth=depth,
-        num_heads=num_heads,
-        dropout=dropout,
-    ).to(device)
+    if use_kimi_linear:
+        model = KimiLinearTransformer(
+            vocab_size=tokenizer.vocab_size,
+            block_size=block_size,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            dropout=dropout,
+            kda_ratio=kda_ratio,
+        ).to(device)
+    else:
+        model = TinyShakespeareTransformer(
+            vocab_size=tokenizer.vocab_size,
+            block_size=block_size,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            dropout=dropout,
+        ).to(device)
     
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[Train] Model parameters: {n_params:,} ({n_params/1e6:.2f}M)")
@@ -300,14 +378,25 @@ def train_run(output_dir: str,
     reference_model = None
     if use_grpo:
         # Create a frozen reference copy of the policy
-        reference_model = TinyShakespeareTransformer(
-            vocab_size=tokenizer.vocab_size,
-            block_size=block_size,
-            embed_dim=embed_dim,
-            depth=depth,
-            num_heads=num_heads,
-            dropout=dropout,
-        ).to(device)
+        if use_kimi_linear:
+            reference_model = KimiLinearTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+            ).to(device)
+        else:
+            reference_model = TinyShakespeareTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+            ).to(device)
         reference_model.load_state_dict(model.state_dict())
         for p in reference_model.parameters():
             p.requires_grad_(False)
@@ -324,8 +413,12 @@ def train_run(output_dir: str,
     print(f"[Train] Starting training loop...\n")
     
     best_val = float("inf")
+    steps_since_improvement = 0
+    patience = early_stopping_patience if early_stopping_patience is not None else float('inf')
+    min_delta = 0.001  # Minimum improvement to count as better
+    
     def eval_cb(step: int, train_loss: float, loss_components: Dict[str, float]):
-        nonlocal best_val
+        nonlocal best_val, steps_since_improvement
         loss_str = f"ce={loss_components.get('ce', 0):.4f}"
         if any(k.startswith('grpo_') for k in loss_components):
             grpo_loss = loss_components.get('grpo_loss', 0)
@@ -335,26 +428,49 @@ def train_run(output_dir: str,
         
         if step % eval_interval == 0:
             val_loss = evaluate(model, get_batch, val_ids, batch_size, device, iters=50)
-            is_best = val_loss < best_val
+            is_best = val_loss < (best_val - min_delta)
             if is_best:
+                improvement = best_val - val_loss
                 best_val = val_loss
+                steps_since_improvement = 0
                 torch.save({
                     "model": model.state_dict(),
                     "tokenizer": {"stoi": tokenizer.stoi, "itos": tokenizer.itos},
-                    "config": {"block_size": block_size, "embed_dim": embed_dim, "depth": depth, "num_heads": num_heads}
+                    "config": {"block_size": block_size, "embed_dim": embed_dim, "depth": depth, "num_heads": num_heads},
+                    "step": step,
+                    "val_loss": val_loss,
                 }, os.path.join(output_dir, "best.pt"))
-            print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} {'(NEW BEST!)' if is_best else ''}")
-            return (step, train_loss, val_loss)
+                print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} (NEW BEST! ↓{improvement:.4f})")
+            else:
+                steps_since_improvement += 1
+                print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} (best: {best_val:.4f}, no improvement: {steps_since_improvement})")
+            
+            # Early stopping check
+            if steps_since_improvement >= patience:
+                print(f"\n[Train] Early stopping: No improvement for {patience} evaluations")
+                print(f"[Train] Best validation loss: {best_val:.4f} at step {step - patience * eval_interval}")
+                return None  # Signal to stop training
+            
+            # Return comprehensive metrics dict for enhanced plotting
+            return {
+                "step": step,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "loss_components": loss_components.copy()
+            }
         elif step % 50 == 0:
             print(f"[Train] Step {step:5d}/{max_steps} | {loss_str}")
         return None
 
     log = train_loop(
         model, get_batch, train_ids, batch_size, device, muon, adamw, max_steps=max_steps,
-        eval_cb=eval_cb, grpo_trainer=grpo_trainer, use_grpo=use_grpo,
+        eval_cb=eval_cb, eval_interval=eval_interval, grpo_trainer=grpo_trainer, use_grpo=use_grpo,
         grpo_interval=grpo_interval, grpo_weight=grpo_weight, tokenizer=tokenizer,
         grpo_metrics=metrics_list, use_multi_token=use_multi_token,
         multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length
     )
     print(f"\n[Train] Training complete! Best val loss: {best_val:.4f}\n")
+    
+    # Convert log to old format for backward compatibility if needed
+    # But keep enhanced format if available
     return {"best_val": best_val, "final_step": max_steps, "log": log}

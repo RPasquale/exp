@@ -19,8 +19,12 @@ def main():
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--max_steps", type=int, default=1000)
-    parser.add_argument("--eval_interval", type=int, default=100)
+    parser.add_argument("--max_steps", type=int, default=1000,
+                       help="Maximum training steps (use large number like 50000 for convergence)")
+    parser.add_argument("--eval_interval", type=int, default=100,
+                       help="Evaluate every N steps")
+    parser.add_argument("--early_stopping_patience", type=int, default=None,
+                       help="Early stopping patience (evaluations without improvement, None = disabled)")
     parser.add_argument("--sweep", action="store_true", help="Run Bayesian sweep over lr and dropout")
     parser.add_argument("--use_grpo", action="store_true", help="Enable GRPO training with candidate generation")
     parser.add_argument("--grpo_weight", type=float, default=0.3, help="Weight for GRPO loss (0.0-1.0)")
@@ -34,6 +38,14 @@ def main():
     parser.add_argument("--routing_method", type=str, default="distribution_match",
                        choices=["distribution_match", "learned", "uniform", "weighted"],
                        help="Routing method for mixture of experts")
+    parser.add_argument("--use_kimi_linear", action="store_true",
+                       help="Use Kimi Linear architecture (KDA attention)")
+    parser.add_argument("--kda_ratio", type=int, default=3,
+                       help="KDA:MLA ratio (default 3:1, meaning 3 KDA layers per 1 full attention layer)")
+    parser.add_argument("--grpo_metrics", type=str, nargs="+",
+                       help="List of GRPO metrics to use (e.g., perplexity diversity length)")
+    parser.add_argument("--grpo_generation_length", type=int, default=None,
+                       help="Maximum generation length for GRPO (default: same as block_size)")
     args = parser.parse_args()
 
     print(f"\n{'#'*60}")
@@ -61,15 +73,21 @@ def main():
         result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
                            num_heads=args.heads, dropout=best_params["dropout"], lr=best_params["lr"],
                            batch_size=args.batch_size, max_steps=args.max_steps, eval_interval=args.eval_interval,
+                           early_stopping_patience=args.early_stopping_patience,
                            use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
-                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl)
+                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
+                           grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
+                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio)
     else:
         print("[Main] Running single training run\n")
         result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
                            num_heads=args.heads, dropout=args.dropout, lr=args.lr, batch_size=args.batch_size,
                            max_steps=args.max_steps, eval_interval=args.eval_interval,
+                           early_stopping_patience=args.early_stopping_patience,
                            use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
-                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl)
+                           grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
+                           grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
+                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio)
 
     log = result.get("log", [])
     plot_path = os.path.join(args.out, "plots", "loss.png")

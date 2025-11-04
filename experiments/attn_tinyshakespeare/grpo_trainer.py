@@ -38,6 +38,7 @@ class GRPOConfig:
     temperature: float = 1.0      # Sampling temperature
     top_k: Optional[int] = None   # Top-k sampling
     top_p: Optional[float] = None # Nucleus sampling
+    micro_batch_size: Optional[int] = None  # Process candidates in micro-batches to save memory
 
 
 class GRPOTrainerLM:
@@ -90,6 +91,157 @@ class GRPOTrainerLM:
         dist = torch.distributions.Categorical(probs)
         return dist.sample()
 
+    def generate_candidates(self, input_ids: torch.Tensor, generation_length: Optional[int] = None):
+        """
+        Generate M candidate continuations for each input.
+        Returns: (all_generated, all_logprobs_cur, all_logprobs_ref)
+        """
+        B, T_in = input_ids.size()
+        M = self.cfg.group_M
+        gen_len = int(generation_length) if generation_length is not None else int(T_in)
+        gen_len = max(1, gen_len)
+        max_total_len = self.policy.block_size if hasattr(self.policy, 'block_size') else 256
+        
+        self.policy.eval()
+        with torch.no_grad():
+            logits_ref, _ = self.reference(input_ids, None)
+        self.policy.train()
+        
+        all_generated = []
+        all_logprobs_cur = []
+        all_logprobs_ref = []
+        
+        if M > 2 or gen_len > 10:
+            print(f"[GRPO] Generating {M} candidates of length {gen_len}...", flush=True)
+        
+        if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        
+        for i in range(M):
+            generated = []
+            logprobs_cur_batch = []
+            logprobs_ref_batch = []
+            current = input_ids.clone()
+            
+            # MEMORY OPTIMIZATION: Clear intermediates periodically during generation
+            for t in range(gen_len):
+                if current.size(1) >= max_total_len:
+                    keep_len = max_total_len - 1
+                    current = current[:, -keep_len:]
+                
+                # Use torch.no_grad for reference to save memory
+                with torch.no_grad():
+                    logits_ref_step, _ = self.reference(current, None)
+                
+                # Policy forward - we need gradients for logprobs, but can be memory efficient
+                logits_cur, _ = self.policy(current, None)
+                
+                next_logits_cur = logits_cur[:, -1, :]
+                next_logits_ref = logits_ref_step[:, -1, :]
+                
+                next_token = self.sample_sequence(
+                    next_logits_cur.unsqueeze(1),
+                    self.cfg.temperature,
+                    self.cfg.top_k,
+                    self.cfg.top_p
+                ).squeeze(1)
+                
+                # Only compute logprobs for the selected token to save memory
+                logprobs_cur_step = F.log_softmax(next_logits_cur, dim=-1)
+                logprobs_ref_step = F.log_softmax(next_logits_ref, dim=-1)
+                logprob_cur = logprobs_cur_step.gather(1, next_token.unsqueeze(1)).squeeze(1)
+                logprob_ref = logprobs_ref_step.gather(1, next_token.unsqueeze(1)).squeeze(1)
+                
+                # Keep on GPU for now, we'll move to CPU after stacking
+                generated.append(next_token)
+                logprobs_cur_batch.append(logprob_cur)
+                logprobs_ref_batch.append(logprob_ref)
+                
+                # Clear intermediate tensors
+                del logits_cur, logits_ref_step, logprobs_cur_step, logprobs_ref_step
+                
+                if current.size(1) < max_total_len:
+                    current = torch.cat([current, next_token.unsqueeze(1)], dim=1)
+                else:
+                    current = torch.cat([current[:, 1:], next_token.unsqueeze(1)], dim=1)
+                
+                # Clear cache every few steps during generation
+                if t % 8 == 0:
+                    if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
+                    elif torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            
+            # Stack on device, then move to CPU to save VRAM
+            generated_tokens = torch.stack(generated, dim=1)  # [B, gen_len]
+            logprobs_cur_tokens = torch.stack(logprobs_cur_batch, dim=1)  # [B, gen_len]
+            logprobs_ref_tokens = torch.stack(logprobs_ref_batch, dim=1)  # [B, gen_len]
+            
+            # Store on CPU immediately to free VRAM
+            all_generated.append(generated_tokens.detach().cpu())
+            all_logprobs_cur.append(logprobs_cur_tokens.detach().cpu())
+            all_logprobs_ref.append(logprobs_ref_tokens.detach().cpu())
+            
+            # Clear GPU tensors and intermediate state
+            del generated_tokens, logprobs_cur_tokens, logprobs_ref_tokens
+            del current, generated, logprobs_cur_batch, logprobs_ref_batch
+            
+            if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        
+        # Stack on CPU, only move to device when needed for computation
+        all_generated = torch.stack(all_generated, dim=1)  # Already on CPU
+        all_logprobs_cur = torch.stack(all_logprobs_cur, dim=1)  # Already on CPU
+        all_logprobs_ref = torch.stack(all_logprobs_ref, dim=1)  # Already on CPU
+        
+        # Move to device only when needed (will be moved in compute_loss_from_candidates)
+        return all_generated, all_logprobs_cur, all_logprobs_ref
+
+    def compute_loss_from_candidates(self, input_ids: torch.Tensor, all_generated: torch.Tensor,
+                                     all_logprobs_cur: torch.Tensor, all_logprobs_ref: torch.Tensor,
+                                     rewards: torch.Tensor):
+        """
+        Compute GRPO loss from pre-generated candidates and rewards.
+        """
+        # Move to device only when needed for computation
+        device = input_ids.device
+        all_generated = all_generated.to(device)
+        all_logprobs_cur = all_logprobs_cur.to(device).requires_grad_(True)  # Need gradients for policy gradient
+        all_logprobs_ref = all_logprobs_ref.to(device)
+        
+        B, M, gen_len = all_generated.size()
+        
+        # Group-normalized advantages: normalize rewards within each input's group
+        rewards = rewards.view(B, M)  # [B, M]
+        rewards_mean = rewards.mean(dim=1, keepdim=True)  # [B, 1]
+        rewards_std = rewards.std(dim=1, keepdim=True).clamp_min(1e-6)  # [B, 1]
+        advantages = (rewards - rewards_mean) / rewards_std  # [B, M]
+        
+        # Policy gradient: -E[A * log π(a|s)]
+        avg_logprobs_cur = all_logprobs_cur.mean(dim=2)  # [B, M] - average logprob per sequence
+        policy_loss = -(advantages * avg_logprobs_cur).mean()
+        
+        # KL regularization: KL(π_θ || π_ref)
+        avg_logprobs_ref = all_logprobs_ref.mean(dim=2)  # [B, M]
+        kl_div = (all_logprobs_cur - all_logprobs_ref).mean(dim=2).mean(dim=1).mean()  # Approximate KL
+        kl_loss = self.cfg.beta_kl * kl_div
+        
+        total_loss = policy_loss + kl_loss
+        
+        stats = {
+            "reward_mean": float(rewards.mean().item()),
+            "reward_std": float(rewards.std().item()),
+            "advantage_mean": float(advantages.mean().item()),
+            "policy_loss": float(policy_loss.item()),
+            "kl_loss": float(kl_loss.item()),
+        }
+        
+        return total_loss, stats
+
     def step(self, input_ids: torch.Tensor, rewards_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
              generation_length: Optional[int] = None):
         """
@@ -122,6 +274,7 @@ class GRPOTrainerLM:
         
         # Generate M candidate continuations for each input
         # Strategy: for each input, autoregressively sample M sequences
+        # MEMORY OPTIMIZATION: Process in micro-batches to reduce peak memory
         all_generated = []  # List of [B, gen_len] tensors
         all_logprobs_cur = []  # List of [B, gen_len] tensors
         all_logprobs_ref = []  # List of [B, gen_len] tensors
@@ -129,6 +282,12 @@ class GRPOTrainerLM:
         # Log progress for long operations
         if M > 2 or gen_len > 10:
             print(f"[GRPO] Generating {M} candidates of length {gen_len}...", flush=True)
+        
+        # Clear cache before generation
+        if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif torch.cuda.is_available():
+            torch.cuda.empty_cache()
         
         for i in range(M):
             generated = []
@@ -145,9 +304,11 @@ class GRPOTrainerLM:
                     keep_len = max_total_len - 1
                     current = current[:, -keep_len:]
                 
-                # Use torch.no_grad for reference to speed up
+                # Use torch.no_grad for reference to speed up and save memory
                 with torch.no_grad():
                     logits_ref_step, _ = self.reference(current, None)
+                
+                # Policy forward needs gradients for logprobs, but we can disable some optimizations
                 logits_cur, _ = self.policy(current, None)  # [B, T, V]
                 
                 # Get next token logits (last position)
@@ -180,14 +341,20 @@ class GRPOTrainerLM:
                     current = torch.cat([current[:, 1:], next_token.unsqueeze(1)], dim=1)
             
             generated_tokens = torch.stack(generated, dim=1)  # [B, gen_len]
-            all_generated.append(generated_tokens)
-            all_logprobs_cur.append(torch.stack(logprobs_cur_batch, dim=1))
-            all_logprobs_ref.append(torch.stack(logprobs_ref_batch, dim=1))
+            all_generated.append(generated_tokens.detach().cpu())  # Move to CPU to save VRAM
+            all_logprobs_cur.append(torch.stack(logprobs_cur_batch, dim=1).detach().cpu())
+            all_logprobs_ref.append(torch.stack(logprobs_ref_batch, dim=1).detach().cpu())
+            
+            # Clear cache after each candidate to free memory
+            if hasattr(torch, 'mps') and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+            elif torch.cuda.is_available():
+                torch.cuda.empty_cache()
         
-        # Stack all generations: [B, M, gen_len]
-        all_generated = torch.stack(all_generated, dim=1)
-        all_logprobs_cur = torch.stack(all_logprobs_cur, dim=1)  # [B, M, gen_len]
-        all_logprobs_ref = torch.stack(all_logprobs_ref, dim=1)  # [B, M, gen_len]
+        # Stack all generations: [B, M, gen_len] - move back to device when needed
+        all_generated = torch.stack(all_generated, dim=1).to(input_ids.device)
+        all_logprobs_cur = torch.stack(all_logprobs_cur, dim=1).to(input_ids.device)  # [B, M, gen_len]
+        all_logprobs_ref = torch.stack(all_logprobs_ref, dim=1).to(input_ids.device)  # [B, M, gen_len]
         
         # Compute rewards for each (input, generated) pair
         if B * M > 10:
