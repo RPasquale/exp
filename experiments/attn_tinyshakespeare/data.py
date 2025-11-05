@@ -1,7 +1,14 @@
 import os
-from typing import Tuple
+from typing import Tuple, Optional, Union
 
 import torch
+
+try:
+    import tiktoken
+    TIKTOKEN_AVAILABLE = True
+except ImportError:
+    tiktoken = None
+    TIKTOKEN_AVAILABLE = False
 
 
 def load_tiny_shakespeare(data_dir: str) -> Tuple[str, str]:
@@ -54,6 +61,70 @@ class CharTokenizer:
 
     def decode(self, t: torch.Tensor) -> str:
         return "".join([self.itos[int(i)] for i in t])
+
+
+class SubwordTokenizer:
+    """
+    Subword tokenizer using tiktoken (GPT-2 style BPE).
+    Uses GPT-2's tokenizer by default, but can use other models.
+    """
+    def __init__(self, model: str = "gpt2"):
+        """
+        Args:
+            model: tiktoken encoding model name
+                - "gpt2": GPT-2 tokenizer (50,257 tokens)
+                - "cl100k_base": GPT-4/Claude tokenizer (100,256 tokens)
+                - "p50k_base": Codex tokenizer (50,257 tokens)
+        """
+        if not TIKTOKEN_AVAILABLE:
+            raise ImportError(
+                "tiktoken is required for subword tokenization. "
+                "Install with: pip install tiktoken"
+            )
+        
+        self.model = model
+        self.encoding = tiktoken.get_encoding(model)
+        self.vocab_size = self.encoding.n_vocab
+        
+        # For compatibility with CharTokenizer interface
+        self.stoi = None  # Not used for subword
+        self.itos = None  # Not used for subword
+    
+    def encode(self, text: Union[str, torch.Tensor]) -> torch.Tensor:
+        """
+        Encode text to token IDs.
+        
+        Args:
+            text: String to encode, or tensor (will decode first)
+        
+        Returns:
+            Tensor of token IDs
+        """
+        if isinstance(text, torch.Tensor):
+            # If tensor passed, decode first then re-encode (shouldn't happen normally)
+            text = self.decode(text)
+        
+        token_ids = self.encoding.encode(text, allowed_special="all")
+        return torch.tensor(token_ids, dtype=torch.long)
+    
+    def decode(self, token_ids: torch.Tensor) -> str:
+        """
+        Decode token IDs back to text.
+        
+        Args:
+            token_ids: Tensor of token IDs
+        
+        Returns:
+            Decoded text string
+        """
+        if isinstance(token_ids, torch.Tensor):
+            ids = token_ids.tolist()
+        else:
+            ids = token_ids
+        
+        # Filter out out-of-vocab tokens
+        ids = [i for i in ids if i < self.vocab_size]
+        return self.encoding.decode(ids)
 
 
 def make_splits(encoded: torch.Tensor, block_size: int, split_ratio=(0.95, 0.05)):

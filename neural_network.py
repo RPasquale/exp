@@ -46,6 +46,11 @@ def main():
                        help="List of GRPO metrics to use (e.g., perplexity diversity length)")
     parser.add_argument("--grpo_generation_length", type=int, default=None,
                        help="Maximum generation length for GRPO (default: same as block_size)")
+    parser.add_argument("--use_subword", action="store_true",
+                       help="Use subword tokenization (BPE) instead of character-level")
+    parser.add_argument("--subword_model", type=str, default="gpt2",
+                       choices=["gpt2", "cl100k_base", "p50k_base"],
+                       help="Subword tokenizer model (gpt2=50k vocab, cl100k_base=100k vocab)")
     args = parser.parse_args()
 
     print(f"\n{'#'*60}")
@@ -77,7 +82,8 @@ def main():
                            use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
                            grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
                            grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
-                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio)
+                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio,
+                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model)
     else:
         print("[Main] Running single training run\n")
         result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
@@ -87,7 +93,8 @@ def main():
                            use_grpo=args.use_grpo, grpo_weight=args.grpo_weight, grpo_interval=args.grpo_interval,
                            grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
                            grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
-                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio)
+                           use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio,
+                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model)
 
     log = result.get("log", [])
     plot_path = os.path.join(args.out, "plots", "loss.png")

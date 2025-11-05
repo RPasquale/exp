@@ -4,9 +4,21 @@ from typing import Dict, Optional, Callable, List, Sequence, Union
 import torch
 import torch.nn as nn
 
+try:
+    import wandb
+    # Check if wandb has the expected API
+    if hasattr(wandb, 'init'):
+        WANDB_AVAILABLE = True
+    else:
+        wandb = None
+        WANDB_AVAILABLE = False
+except (ImportError, AttributeError):
+    wandb = None
+    WANDB_AVAILABLE = False
+
 from .model import TinyShakespeareTransformer
 from .kimi_linear import KimiLinearTransformer
-from .data import load_tiny_shakespeare, CharTokenizer, make_splits
+from .data import load_tiny_shakespeare, CharTokenizer, SubwordTokenizer, make_splits
 from .grpo_trainer import GRPOTrainerLM, GRPOConfig
 from .optim_utils import muon_param_groups
 from .reward_metrics import (
@@ -19,11 +31,17 @@ from .reward_metrics import (
 def get_device() -> torch.device:
     """Get best available device (MPS > CUDA > CPU)"""
     if torch.backends.mps.is_available():
-        return torch.device("mps")
+        device = torch.device("mps")
+        print(f"[Device] Using MPS (Metal Performance Shaders)")
+        return device
     elif torch.cuda.is_available():
-        return torch.device("cuda")
+        device = torch.device("cuda")
+        print(f"[Device] Using CUDA")
+        return device
     else:
-        return torch.device("cpu")
+        device = torch.device("cpu")
+        print(f"[Device] WARNING: Using CPU (MPS/CUDA not available)")
+        return device
 
 
 def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size: int, device: torch.device,
@@ -45,7 +63,7 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
     model.train()
     log = []
     
-    def compute_reward_fn(tokenizer: CharTokenizer) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    def compute_reward_fn(tokenizer: Union[CharTokenizer, SubwordTokenizer]) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Default reward: mean log-probability of generated tokens."""
         def reward_fn(input_ids: torch.Tensor, generated_ids: torch.Tensor) -> torch.Tensor:
             """
@@ -85,7 +103,15 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
     }
     
     for step in range(1, max_steps + 1):
+        if step == 1:
+            print(f"[Train] Starting first training step...", flush=True)
         x, y = get_batch(train_ids, batch_size, device)
+        if step == 1:
+            print(f"[Train] Got batch: x.shape={x.shape}, y.shape={y.shape}", flush=True)
+            print(f"[Device] Batch device: x={x.device}, y={y.device}, expected={device}", flush=True)
+            if x.device.type != device.type:
+                print(f"[Device] ERROR: Batch not on {device}! Moving...", flush=True)
+                x, y = x.to(device), y.to(device)
         total_loss = 0.0
         loss_components = {}
         
@@ -95,7 +121,11 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
             if use_multi_token:
                 # Multi-token prediction: predict 1, 2, 4, 8 steps ahead
                 steps = multi_token_steps or [1, 2, 4, 8]
+                if step == 1:
+                    print(f"[Train] Running forward pass with multi-token prediction (steps={steps})...", flush=True)
                 logits, ce_loss = model(x, y, multi_token=True, prediction_steps=steps)
+                if step == 1:
+                    print(f"[Train] Forward pass complete: ce_loss={float(ce_loss.item()):.4f}", flush=True)
                 ce_val = float(ce_loss.item())
                 loss_components["ce_multi"] = ce_val
                 loss_components["ce"] = ce_val
@@ -156,7 +186,7 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
             aggregated_reward_mean = 0.0
             aggregated_reward_std = 0.0
             tracked_rewards = 0
-            
+
             # MEMORY OPTIMIZATION: Generate candidates ONCE, compute all metrics on same generations
             try:
                 # Clear cache before GRPO
@@ -238,21 +268,29 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
         
         # Backward pass (if we have any loss)
         if total_loss != 0.0:
+            if step == 1:
+                print(f"[Train] Running backward pass...", flush=True)
             if muon_opt is not None:
                 muon_opt.zero_grad(set_to_none=True)
             if adamw_opt is not None:
                 adamw_opt.zero_grad(set_to_none=True)
             
             total_loss.backward()
+            if step == 1:
+                print(f"[Train] Backward complete, clipping gradients...", flush=True)
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             
             if muon_opt is not None:
                 muon_opt.step()
             if adamw_opt is not None:
                 adamw_opt.step()
+            if step == 1:
+                print(f"[Train] Optimizer step complete!", flush=True)
         
         # Logging
         train_loss = loss_components.get("ce", 0.0)
+        if step <= 5 or step % 10 == 0:
+            print(f"[Train] Step {step:5d}/{max_steps} | ce={loss_components.get('ce', 0):.4f}", flush=True)
         if eval_cb is not None:
             maybe = eval_cb(step, train_loss, loss_components)
             if maybe is not None:
@@ -307,9 +345,21 @@ def train_run(output_dir: str,
               multi_token_steps: Optional[List[int]] = None,  # [1, 2, 4, 8] for multi-token prediction
               use_kimi_linear: bool = False,  # Use Kimi Linear architecture instead of standard attention
               kda_ratio: int = 3,  # KDA:MLA ratio (default 3:1)
-              device: Optional[torch.device] = None) -> Dict[str, float]:
+              use_subword_tokenization: bool = False,  # Use subword tokenization instead of character-level
+              subword_model: str = "gpt2",  # tiktoken model: "gpt2", "cl100k_base", "p50k_base"
+              device: Optional[torch.device] = None,
+              wandb_project: Optional[str] = None,
+              wandb_run_name: Optional[str] = None,
+              wandb_config: Optional[Dict] = None) -> Dict[str, float]:
     if device is None:
         device = get_device()
+    else:
+        print(f"[Device] Using provided device: {device}")
+    
+    # Ensure model and tensors are on MPS if available
+    if torch.backends.mps.is_available() and device.type != "mps":
+        print(f"[Device] WARNING: MPS available but using {device}. Switching to MPS...")
+        device = torch.device("mps")
     
     metrics_list: List[str] = []
     if grpo_metrics is not None:
@@ -336,16 +386,28 @@ def train_run(output_dir: str,
     if use_multi_token:
         steps = multi_token_steps or [1, 2, 4, 8]
         print(f"[Train] Multi-token prediction: enabled with steps {steps}")
+    print(f"[Train] Tokenization: {'Subword (BPE)' if use_subword_tokenization else 'Character-level'}")
     print(f"{'='*60}\n")
     
     os.makedirs(output_dir, exist_ok=True)
     text_all, text_test = load_tiny_shakespeare(os.path.join(output_dir, "data"))
-    tokenizer = CharTokenizer(text_all + text_test)
+    
+    # Choose tokenizer based on mode
+    if use_subword_tokenization:
+        tokenizer = SubwordTokenizer(model=subword_model)
+        print(f"[Train] Using subword tokenization (model: {subword_model})")
+    else:
+        tokenizer = CharTokenizer(text_all + text_test)
+        print(f"[Train] Using character-level tokenization")
+    
     print(f"[Train] Vocabulary size: {tokenizer.vocab_size}")
     
     encoded_all = tokenizer.encode(text_all)
     train_ids, val_ids, get_batch = make_splits(encoded_all, block_size)
     print(f"[Train] Train tokens: {len(train_ids):,}, Val tokens: {len(val_ids):,}")
+    # Note: get_batch will move batches to device, so we keep IDs on CPU to save memory
+    if torch.backends.mps.is_available() and device.type == "mps":
+        print(f"[Device] Data IDs on CPU (will be moved to {device} per batch)")
 
     if use_kimi_linear:
         model = KimiLinearTransformer(
@@ -357,6 +419,12 @@ def train_run(output_dir: str,
             dropout=dropout,
             kda_ratio=kda_ratio,
         ).to(device)
+        # Verify model is on MPS
+        actual_device = next(model.parameters()).device
+        if actual_device.type != device.type:
+            print(f"[Device] WARNING: Model on {actual_device}, expected {device}")
+        else:
+            print(f"[Device] Model verified on {actual_device}")
     else:
         model = TinyShakespeareTransformer(
             vocab_size=tokenizer.vocab_size,
@@ -412,6 +480,40 @@ def train_run(output_dir: str,
     
     print(f"[Train] Starting training loop...\n")
     
+    # Initialize WandB if requested
+    wandb_run = None
+    if wandb_project and WANDB_AVAILABLE:
+        wandb_config_dict = {
+            "block_size": block_size,
+            "embed_dim": embed_dim,
+            "depth": depth,
+            "num_heads": num_heads,
+            "batch_size": batch_size,
+            "lr": lr,
+            "dropout": dropout,
+            "max_steps": max_steps,
+            "use_kimi_linear": use_kimi_linear,
+            "kda_ratio": kda_ratio,
+            "use_grpo": use_grpo,
+            "grpo_weight": grpo_weight,
+            "grpo_interval": grpo_interval,
+            "grpo_metrics": list(metrics_list) if metrics_list else [],
+            "use_multi_token": use_multi_token,
+            "early_stopping_patience": early_stopping_patience,
+        }
+        if wandb_config:
+            wandb_config_dict.update(wandb_config)
+        
+        wandb_run = wandb.init(
+            project=wandb_project,
+            name=wandb_run_name,
+            config=wandb_config_dict,
+            reinit=True,
+        )
+        print(f"[Train] WandB initialized: {wandb_run.name}")
+    elif wandb_project and not WANDB_AVAILABLE:
+        print(f"[Train] Warning: WandB requested but not installed. Install with: pip install wandb")
+    
     best_val = float("inf")
     steps_since_improvement = 0
     patience = early_stopping_patience if early_stopping_patience is not None else float('inf')
@@ -433,9 +535,18 @@ def train_run(output_dir: str,
                 improvement = best_val - val_loss
                 best_val = val_loss
                 steps_since_improvement = 0
+                # Save tokenizer info based on type
+                tokenizer_info = {}
+                if hasattr(tokenizer, "stoi") and tokenizer.stoi is not None:
+                    # Character tokenizer
+                    tokenizer_info = {"stoi": tokenizer.stoi, "itos": tokenizer.itos, "type": "char"}
+                else:
+                    # Subword tokenizer
+                    tokenizer_info = {"model": tokenizer.model, "vocab_size": tokenizer.vocab_size, "type": "subword"}
+                
                 torch.save({
                     "model": model.state_dict(),
-                    "tokenizer": {"stoi": tokenizer.stoi, "itos": tokenizer.itos},
+                    "tokenizer": tokenizer_info,
                     "config": {"block_size": block_size, "embed_dim": embed_dim, "depth": depth, "num_heads": num_heads},
                     "step": step,
                     "val_loss": val_loss,
@@ -451,6 +562,28 @@ def train_run(output_dir: str,
                 print(f"[Train] Best validation loss: {best_val:.4f} at step {step - patience * eval_interval}")
                 return None  # Signal to stop training
             
+            # Log to WandB
+            if wandb_run:
+                log_dict = {
+                    "train/loss": train_loss,
+                    "val/loss": val_loss,
+                    "train/ce_loss": loss_components.get('ce', 0),
+                }
+                # Log multi-token CE if available
+                if 'ce_multi' in loss_components:
+                    log_dict["train/ce_multi"] = loss_components['ce_multi']
+                # Log GRPO metrics
+                if any(k.startswith('grpo_') for k in loss_components):
+                    log_dict["train/grpo_loss"] = loss_components.get('grpo_loss', 0)
+                    log_dict["train/grpo_reward_mean"] = loss_components.get('grpo_reward_mean', 0)
+                    # Log per-metric rewards
+                    for metric in metrics_list or []:
+                        if f'grpo_reward_{metric}' in loss_components:
+                            log_dict[f"train/grpo_reward_{metric}"] = loss_components[f'grpo_reward_{metric}']
+                        if f'grpo_loss_{metric}' in loss_components:
+                            log_dict[f"train/grpo_loss_{metric}"] = loss_components[f'grpo_loss_{metric}']
+                wandb_run.log(log_dict, step=step)
+            
             # Return comprehensive metrics dict for enhanced plotting
             return {
                 "step": step,
@@ -460,6 +593,15 @@ def train_run(output_dir: str,
             }
         elif step % 50 == 0:
             print(f"[Train] Step {step:5d}/{max_steps} | {loss_str}")
+            # Log to WandB even for non-eval steps
+            if wandb_run:
+                log_dict = {
+                    "train/loss": train_loss,
+                    "train/ce_loss": loss_components.get('ce', 0),
+                }
+                if 'ce_multi' in loss_components:
+                    log_dict["train/ce_multi"] = loss_components['ce_multi']
+                wandb_run.log(log_dict, step=step)
         return None
 
     log = train_loop(
@@ -470,6 +612,11 @@ def train_run(output_dir: str,
         multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length
     )
     print(f"\n[Train] Training complete! Best val loss: {best_val:.4f}\n")
+    
+    # Finish WandB run
+    if wandb_run:
+        wandb_run.summary["best_val_loss"] = best_val
+        wandb_run.finish()
     
     # Convert log to old format for backward compatibility if needed
     # But keep enhanced format if available
