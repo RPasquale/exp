@@ -18,6 +18,12 @@ except (ImportError, AttributeError):
 
 from .model import TinyShakespeareTransformer
 from .kimi_linear import KimiLinearTransformer
+from .kimi_linear_enhanced import EnhancedKimiLinearTransformer
+from .kimi_long_context import LongContextKimiTransformer
+from .kimi_long_context_reasoning import LongContextKimiTransformer as LongContextReasoningKimiTransformer
+from .long_context_reasoning import LongContextConfig
+from .kimi_multi_tokenization import MultiTokenizationKimiTransformer
+from .multi_tokenization import MultiTokenizer, make_multi_splits
 from .data import load_tiny_shakespeare, CharTokenizer, SubwordTokenizer, make_splits
 from .grpo_trainer import GRPOTrainerLM, GRPOConfig
 from .optim_utils import muon_param_groups
@@ -44,13 +50,15 @@ def get_device() -> torch.device:
         return device
 
 
-def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size: int, device: torch.device,
+def train_loop(model: nn.Module, get_batch, train_ids, batch_size: int, device: torch.device,
                muon_opt, adamw_opt, max_steps: int, eval_cb=None, eval_interval: int = 100,
                grpo_trainer: Optional[GRPOTrainerLM] = None,
                use_grpo: bool = False, grpo_interval: int = 5, grpo_weight: float = 0.5,
                tokenizer=None, grpo_metrics: Optional[Sequence[str]] = None,
                use_multi_token: bool = True, multi_token_steps: Optional[List[int]] = None,
-               grpo_generation_length: Optional[int] = None):
+               grpo_generation_length: Optional[int] = None,
+               use_multi_tokenization: bool = False,
+               wandb_run=None):  # WandB run for per-step logging
     """
     Training loop with optional GRPO updates.
     
@@ -105,42 +113,63 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
     for step in range(1, max_steps + 1):
         if step == 1:
             print(f"[Train] Starting first training step...", flush=True)
-        x, y = get_batch(train_ids, batch_size, device)
-        if step == 1:
-            print(f"[Train] Got batch: x.shape={x.shape}, y.shape={y.shape}", flush=True)
-            print(f"[Device] Batch device: x={x.device}, y={y.device}, expected={device}", flush=True)
-            if x.device.type != device.type:
-                print(f"[Device] ERROR: Batch not on {device}! Moving...", flush=True)
-                x, y = x.to(device), y.to(device)
+        
+        # Handle multi-tokenization vs single tokenization
+        if use_multi_tokenization:
+            # Multi-tokenization: get dict batches
+            x_dict, y_dict = get_batch(train_ids, batch_size, device)
+            if step == 1:
+                print(f"[Train] Got multi-tokenization batch:")
+                for level, x in x_dict.items():
+                    print(f"  {level}: x.shape={x.shape}, y.shape={y_dict[level].shape}", flush=True)
+        else:
+            # Single tokenization: get tensor batches
+            x, y = get_batch(train_ids, batch_size, device)
+            if step == 1:
+                print(f"[Train] Got batch: x.shape={x.shape}, y.shape={y.shape}", flush=True)
+                print(f"[Device] Batch device: x={x.device}, y={y.device}, expected={device}", flush=True)
+                if x.device.type != device.type:
+                    print(f"[Device] ERROR: Batch not on {device}! Moving...", flush=True)
+                    x, y = x.to(device), y.to(device)
+        
         total_loss = 0.0
         loss_components = {}
         
-        # Multi-token prediction CE loss (supervised learning on ground truth)
+        # Multi-token prediction CE loss (ALWAYS ENABLED - permanent feature)
         # This predicts tokens at multiple future positions to learn better sequence representations
+        # Steps: [1, 2, 4, 8] by default - predicts tokens 1, 2, 4, and 8 positions ahead
         if grpo_weight < 1.0:
-            if use_multi_token:
-                # Multi-token prediction: predict 1, 2, 4, 8 steps ahead
-                steps = multi_token_steps or [1, 2, 4, 8]
-                if step == 1:
-                    print(f"[Train] Running forward pass with multi-token prediction (steps={steps})...", flush=True)
-                logits, ce_loss = model(x, y, multi_token=True, prediction_steps=steps)
-                if step == 1:
-                    print(f"[Train] Forward pass complete: ce_loss={float(ce_loss.item()):.4f}", flush=True)
-                ce_val = float(ce_loss.item())
-                loss_components["ce_multi"] = ce_val
-                loss_components["ce"] = ce_val
-                # Store multi-token steps for logging
-                loss_components["multi_token_steps"] = steps
+            # Multi-token prediction is always enabled (permanent feature)
+            steps = multi_token_steps or [1, 2, 4, 8]  # Default: predict 1, 2, 4, 8 steps ahead
+            if step == 1:
+                print(f"[Train] Multi-token prediction ENABLED (permanent): steps={steps}", flush=True)
+            
+            if use_multi_tokenization:
+                # Multi-tokenization forward pass
+                logits_dict, ce_loss = model(x_dict, y_dict, multi_token=True, prediction_steps=steps)
+                logits = logits_dict  # For compatibility
             else:
-                # Standard next-token prediction
-                logits, ce_loss = model(x, y, multi_token=False)
-                loss_components["ce"] = float(ce_loss.item())
+                # Single tokenization forward pass
+                logits, ce_loss = model(x, y, multi_token=True, prediction_steps=steps)
+            
+            if step == 1:
+                print(f"[Train] Forward pass complete: ce_loss={float(ce_loss.item()):.4f}", flush=True)
+            ce_val = float(ce_loss.item())
+            loss_components["ce_multi"] = ce_val
+            loss_components["ce"] = ce_val
+            # Store multi-token steps for logging
+            loss_components["multi_token_steps"] = steps
             
             ce_loss_scaled = (1.0 - grpo_weight) * ce_loss
             total_loss = total_loss + ce_loss_scaled
         else:
-            # Only GRPO, but still need forward pass
-            logits, _ = model(x, None)
+            # Only GRPO, but still need forward pass (multi-token still enabled for consistency)
+            steps = multi_token_steps or [1, 2, 4, 8]
+            if use_multi_tokenization:
+                logits_dict, _ = model(x_dict, None, multi_token=True, prediction_steps=steps)
+                logits = logits_dict
+            else:
+                logits, _ = model(x, None, multi_token=True, prediction_steps=steps)
         
         # GRPO update (reinforcement learning on generations)
         # Uses the SAME sequences as CE loss, but optimizes for reward metrics
@@ -291,6 +320,37 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
         train_loss = loss_components.get("ce", 0.0)
         if step <= 5 or step % 10 == 0:
             print(f"[Train] Step {step:5d}/{max_steps} | ce={loss_components.get('ce', 0):.4f}", flush=True)
+        
+        # Log to WandB every step
+        if wandb_run is not None:
+            # Get total loss value
+            if isinstance(total_loss, torch.Tensor):
+                total_loss_val = float(total_loss.item())
+            else:
+                total_loss_val = float(total_loss) if total_loss != 0.0 else 0.0
+            
+            log_dict = {
+                "train/step": step,
+                "train/loss": total_loss_val,
+                "train/ce_loss": loss_components.get("ce", 0.0),
+            }
+            # Log multi-token CE if available
+            if "ce_multi" in loss_components:
+                log_dict["train/ce_multi"] = loss_components["ce_multi"]
+            # Log GRPO metrics if available
+            if any(k.startswith("grpo_") for k in loss_components):
+                log_dict["train/grpo_loss"] = loss_components.get("grpo_loss", 0.0)
+                log_dict["train/grpo_reward_mean"] = loss_components.get("grpo_reward_mean", 0.0)
+                log_dict["train/grpo_reward_std"] = loss_components.get("grpo_reward_std", 0.0)
+                # Log per-metric GRPO losses
+                for key in loss_components:
+                    if key.startswith("grpo_loss_") or key.startswith("grpo_"):
+                        log_dict[f"train/{key}"] = loss_components[key]
+            # Log learning rate if available
+            if adamw_opt is not None and len(adamw_opt.param_groups) > 0:
+                log_dict["train/lr"] = adamw_opt.param_groups[0].get("lr", 0.0)
+            wandb_run.log(log_dict, step=step)
+        
         if eval_cb is not None:
             maybe = eval_cb(step, train_loss, loss_components)
             if maybe is not None:
@@ -304,12 +364,26 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
 
 
 @torch.no_grad()
-def evaluate(model: nn.Module, get_batch, val_ids: torch.Tensor, batch_size: int, device: torch.device, iters: int = 50) -> float:
+def evaluate(model: nn.Module, get_batch, val_ids, batch_size: int, device: torch.device, iters: int = 50, 
+             use_multi_tokenization: bool = False, multi_token_steps: Optional[List[int]] = None) -> float:
+    """
+    Evaluate model on validation set.
+    
+    Handles both single tokenization (val_ids is Tensor) and multi-tokenization (val_ids is Dict).
+    """
     model.eval()
     losses = []
+    steps = multi_token_steps or [1, 2, 4, 8]
+    
     for _ in range(iters):
-        x, y = get_batch(val_ids, batch_size, device)
-        _, loss = model(x, y)
+        if use_multi_tokenization:
+            # Multi-tokenization: val_ids is a dict
+            x_dict, y_dict = get_batch(val_ids, batch_size, device)
+            _, loss = model(x_dict, y_dict, multi_token=True, prediction_steps=steps)
+        else:
+            # Single tokenization: val_ids is a Tensor
+            x, y = get_batch(val_ids, batch_size, device)
+            _, loss = model(x, y, multi_token=True, prediction_steps=steps)
         losses.append(float(loss.item()))
     return sum(losses) / max(1, len(losses))
 
@@ -341,12 +415,47 @@ def train_run(output_dir: str,
               grpo_beta_kl: float = 0.05,
               grpo_generation_length: Optional[int] = None,
               grpo_metrics: Optional[Union[str, Sequence[str]]] = None,
-              use_multi_token: bool = True,  # Enable multi-token prediction for CE
-              multi_token_steps: Optional[List[int]] = None,  # [1, 2, 4, 8] for multi-token prediction
+              use_multi_token: bool = True,  # Multi-token prediction (ALWAYS ENABLED - permanent feature)
+              multi_token_steps: Optional[List[int]] = None,  # [1, 2, 4, 8] for multi-token prediction (default: [1, 2, 4, 8])
               use_kimi_linear: bool = False,  # Use Kimi Linear architecture instead of standard attention
+              use_enhanced_kimi: bool = False,  # Use enhanced KDA with all improvements
               kda_ratio: int = 3,  # KDA:MLA ratio (default 3:1)
+              # Enhanced KDA options
+              kda_num_scales: int = 2,
+              kda_use_learned_init: bool = True,
+              kda_use_residual: bool = True,
+              kda_use_adaptive_gates: bool = True,
+              # Enhanced MLA options
+              mla_use_rope: bool = True,
+              mla_sparse_pattern: Optional[str] = "local_global",
+              mla_local_window: int = 64,
+              mla_global_stride: int = 4,
+              # Adaptive routing
+              learn_ratio: bool = False,
+              # Long-context options
+              use_long_context: bool = False,  # Use long-context optimizations (old version)
+              use_long_context_reasoning: bool = False,  # Use new long-context reasoning module
+              use_hierarchical: bool = True,  # Hierarchical attention (fine + coarse)
+              fine_window: int = 128,  # Local window size
+              coarse_stride: int = 4,  # Downsampling stride
+              use_chunked: bool = False,  # Chunked processing for very long sequences
+              chunk_size: int = 2048,  # Chunk size
+              chunk_overlap: int = 256,  # Overlap between chunks
+              # Long-context reasoning config
+              lc_rope_extension: str = "yarn",  # "yarn", "longrope", "ntk", "pi", "none"
+              lc_training_length: int = 2048,  # Training context length
+              lc_inference_length: int = 8192,  # Inference context length
+              lc_use_memory: bool = True,  # Enable memory mechanism
+              lc_memory_size: int = 512,  # Memory vector size
+              lc_use_position_biasing: bool = True,  # Mitigate lost-in-the-middle
               use_subword_tokenization: bool = False,  # Use subword tokenization instead of character-level
               subword_model: str = "gpt2",  # tiktoken model: "gpt2", "cl100k_base", "p50k_base"
+              # Multi-tokenization options (PERMANENT FEATURE)
+              use_multi_tokenization: bool = True,  # Train on char + subword + word simultaneously
+              use_char_level: bool = True,  # Enable character-level in multi-tokenization
+              use_subword_level: bool = True,  # Enable subword-level in multi-tokenization
+              use_word_level: bool = True,  # Enable word-level in multi-tokenization
+              tokenization_weights: Optional[Dict[str, float]] = None,  # Weights: {'char': 0.4, 'subword': 0.4, 'word': 0.2}
               device: Optional[torch.device] = None,
               wandb_project: Optional[str] = None,
               wandb_run_name: Optional[str] = None,
@@ -372,9 +481,15 @@ def train_run(output_dir: str,
     print(f"\n{'='*60}")
     print(f"[Train] Starting training run")
     print(f"[Train] Config: block_size={block_size}, embed_dim={embed_dim}, depth={depth}, heads={num_heads}")
-    print(f"[Train] Architecture: {'Kimi Linear (KDA)' if use_kimi_linear else 'Standard Transformer'}")
+    print(f"[Train] Architecture: {'Long-Context Reasoning KIMI' if use_long_context_reasoning else ('Enhanced Kimi Linear' if use_enhanced_kimi else ('Kimi Linear (KDA)' if use_kimi_linear else 'Standard Transformer'))}")
     if use_kimi_linear:
         print(f"[Train] KDA:MLA ratio: {kda_ratio}:1")
+        if use_long_context_reasoning:
+            print(f"[Train] Long-Context Reasoning: RoPE={lc_rope_extension}, training={lc_training_length}, inference={lc_inference_length}")
+            print(f"[Train] Memory: {'Enabled' if lc_use_memory else 'Disabled'}, Position Bias: {'Enabled' if lc_use_position_biasing else 'Disabled'}")
+        elif use_enhanced_kimi:
+            print(f"[Train] Enhanced features: scales={kda_num_scales}, learned_init={kda_use_learned_init}, residual={kda_use_residual}, adaptive_gates={kda_use_adaptive_gates}")
+            print(f"[Train] MLA features: RoPE={mla_use_rope}, sparse={mla_sparse_pattern}, learn_ratio={learn_ratio}")
     print(f"[Train] Training: batch_size={batch_size}, lr={lr:.2e}, dropout={dropout:.3f}, max_steps={max_steps}")
     print(f"[Train] Device: {device}")
     print(f"[Train] GRPO: enabled={use_grpo}, weight={grpo_weight:.2f}, interval={grpo_interval}, M={grpo_group_M}")
@@ -383,42 +498,165 @@ def train_run(output_dir: str,
         print(f"[Train] GRPO metrics: {metrics_display}")
         if grpo_generation_length is not None:
             print(f"[Train] GRPO generation length cap: {grpo_generation_length}")
-    if use_multi_token:
-        steps = multi_token_steps or [1, 2, 4, 8]
-        print(f"[Train] Multi-token prediction: enabled with steps {steps}")
-    print(f"[Train] Tokenization: {'Subword (BPE)' if use_subword_tokenization else 'Character-level'}")
-    print(f"{'='*60}\n")
+    # Multi-token prediction is ALWAYS ENABLED (permanent feature)
+    steps = multi_token_steps or [1, 2, 4, 8]
+    print(f"[Train] Multi-token prediction: ALWAYS ENABLED (permanent) with steps {steps}")
     
     os.makedirs(output_dir, exist_ok=True)
     text_all, text_test = load_tiny_shakespeare(os.path.join(output_dir, "data"))
     
-    # Choose tokenizer based on mode
-    if use_subword_tokenization:
-        tokenizer = SubwordTokenizer(model=subword_model)
-        print(f"[Train] Using subword tokenization (model: {subword_model})")
+    # MULTI-TOKENIZATION: Train on char + subword + word simultaneously (PERMANENT FEATURE)
+    use_multi_tokenization_mode = use_multi_tokenization and use_kimi_linear
+    
+    if use_multi_tokenization_mode:
+        print(f"[Train] Multi-Tokenization: ENABLED (PERMANENT)")
+        print(f"[Train] Levels: char={use_char_level}, subword={use_subword_level}, word={use_word_level}")
+        
+        # Initialize multi-tokenizer
+        multi_tokenizer = MultiTokenizer(
+            text_all + text_test,
+            use_char=use_char_level,
+            use_subword=use_subword_level,
+            use_word=use_word_level,
+            subword_model=subword_model,
+        )
+        
+        # Encode at all levels
+        print(f"[Train] Encoding text at all tokenization levels...")
+        encoded_all_dict = multi_tokenizer.encode_all(text_all)
+        print(f"[Train] Encoded lengths:")
+        for level, encoded in encoded_all_dict.items():
+            print(f"  {level}: {len(encoded):,} tokens")
+        
+        # Create splits for multi-tokenization
+        train_dict, val_dict, get_batch_multi = make_multi_splits(encoded_all_dict, block_size)
+        print(f"[Train] Train/val splits created for multi-tokenization")
+        
+        # For compatibility, create a wrapper tokenizer
+        tokenizer = multi_tokenizer
+        train_ids = train_dict  # Will be handled differently in training loop
+        val_ids = val_dict
+        get_batch = get_batch_multi
     else:
-        tokenizer = CharTokenizer(text_all + text_test)
-        print(f"[Train] Using character-level tokenization")
+        # Single tokenization mode (fallback or if disabled)
+        print(f"[Train] Tokenization: {'Subword (BPE)' if use_subword_tokenization else 'Character-level'}")
+        
+        # Choose tokenizer based on mode
+        if use_subword_tokenization:
+            tokenizer = SubwordTokenizer(model=subword_model)
+            print(f"[Train] Using subword tokenization (model: {subword_model})")
+        else:
+            tokenizer = CharTokenizer(text_all + text_test)
+            print(f"[Train] Using character-level tokenization")
+        
+        print(f"[Train] Vocabulary size: {tokenizer.vocab_size}")
+        
+        encoded_all = tokenizer.encode(text_all)
+        train_ids, val_ids, get_batch = make_splits(encoded_all, block_size)
+        print(f"[Train] Train tokens: {len(train_ids):,}, Val tokens: {len(val_ids):,}")
     
-    print(f"[Train] Vocabulary size: {tokenizer.vocab_size}")
-    
-    encoded_all = tokenizer.encode(text_all)
-    train_ids, val_ids, get_batch = make_splits(encoded_all, block_size)
-    print(f"[Train] Train tokens: {len(train_ids):,}, Val tokens: {len(val_ids):,}")
     # Note: get_batch will move batches to device, so we keep IDs on CPU to save memory
     if torch.backends.mps.is_available() and device.type == "mps":
         print(f"[Device] Data IDs on CPU (will be moved to {device} per batch)")
 
     if use_kimi_linear:
-        model = KimiLinearTransformer(
-            vocab_size=tokenizer.vocab_size,
-            block_size=block_size,
-            embed_dim=embed_dim,
-            depth=depth,
-            num_heads=num_heads,
-            dropout=dropout,
-            kda_ratio=kda_ratio,
-        ).to(device)
+        if use_long_context_reasoning:
+            # Use new long-context reasoning module
+            lc_config = LongContextConfig(
+                rope_extension=lc_rope_extension,
+                training_length=lc_training_length,
+                inference_length=lc_inference_length,
+                use_memory=lc_use_memory,
+                memory_size=lc_memory_size,
+                use_position_biasing=lc_use_position_biasing,
+            )
+            model = LongContextReasoningKimiTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+                lc_config=lc_config,
+            ).to(device)
+        elif use_multi_tokenization_mode:
+            # Multi-tokenization model
+            model = MultiTokenizationKimiTransformer(
+                char_vocab_size=multi_tokenizer.char_vocab_size,
+                subword_vocab_size=multi_tokenizer.subword_vocab_size,
+                word_vocab_size=multi_tokenizer.word_vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+                use_char=use_char_level,
+                use_subword=use_subword_level,
+                use_word=use_word_level,
+                tokenization_weights=tokenization_weights,
+                kda_num_scales=kda_num_scales,
+                kda_use_learned_init=kda_use_learned_init,
+                kda_use_residual=kda_use_residual,
+                kda_use_adaptive_gates=kda_use_adaptive_gates,
+                mla_use_rope=mla_use_rope,
+                mla_sparse_pattern=mla_sparse_pattern,
+                mla_local_window=mla_local_window,
+                mla_global_stride=mla_global_stride,
+            ).to(device)
+        elif use_long_context:
+            model = LongContextKimiTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+                use_hierarchical=use_hierarchical,
+                fine_window=fine_window,
+                coarse_stride=coarse_stride,
+                use_chunked=use_chunked,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                kda_num_scales=kda_num_scales,
+                kda_use_learned_init=kda_use_learned_init,
+                kda_use_residual=kda_use_residual,
+                mla_use_rope=mla_use_rope,
+                mla_sparse_pattern=mla_sparse_pattern,
+                mla_local_window=mla_local_window,
+                mla_global_stride=mla_global_stride,
+            ).to(device)
+        elif use_enhanced_kimi:
+            model = EnhancedKimiLinearTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+                learn_ratio=learn_ratio,
+                kda_num_scales=kda_num_scales,
+                kda_use_learned_init=kda_use_learned_init,
+                kda_use_residual=kda_use_residual,
+                kda_use_adaptive_gates=kda_use_adaptive_gates,
+                mla_use_rope=mla_use_rope,
+                mla_sparse_pattern=mla_sparse_pattern,
+                mla_local_window=mla_local_window,
+                mla_global_stride=mla_global_stride,
+            ).to(device)
+        else:
+            model = KimiLinearTransformer(
+                vocab_size=tokenizer.vocab_size,
+                block_size=block_size,
+                embed_dim=embed_dim,
+                depth=depth,
+                num_heads=num_heads,
+                dropout=dropout,
+                kda_ratio=kda_ratio,
+            ).to(device)
         # Verify model is on MPS
         actual_device = next(model.parameters()).device
         if actual_device.type != device.type:
@@ -447,15 +685,58 @@ def train_run(output_dir: str,
     if use_grpo:
         # Create a frozen reference copy of the policy
         if use_kimi_linear:
-            reference_model = KimiLinearTransformer(
-                vocab_size=tokenizer.vocab_size,
-                block_size=block_size,
-                embed_dim=embed_dim,
-                depth=depth,
-                num_heads=num_heads,
-                dropout=dropout,
-                kda_ratio=kda_ratio,
-            ).to(device)
+            if use_long_context:
+                reference_model = LongContextKimiTransformer(
+                    vocab_size=tokenizer.vocab_size,
+                    block_size=block_size,
+                    embed_dim=embed_dim,
+                    depth=depth,
+                    num_heads=num_heads,
+                    dropout=dropout,
+                    kda_ratio=kda_ratio,
+                    use_hierarchical=use_hierarchical,
+                    fine_window=fine_window,
+                    coarse_stride=coarse_stride,
+                    use_chunked=use_chunked,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    kda_num_scales=kda_num_scales,
+                    kda_use_learned_init=kda_use_learned_init,
+                    kda_use_residual=kda_use_residual,
+                    mla_use_rope=mla_use_rope,
+                    mla_sparse_pattern=mla_sparse_pattern,
+                    mla_local_window=mla_local_window,
+                    mla_global_stride=mla_global_stride,
+                ).to(device)
+            elif use_enhanced_kimi:
+                reference_model = EnhancedKimiLinearTransformer(
+                    vocab_size=tokenizer.vocab_size,
+                    block_size=block_size,
+                    embed_dim=embed_dim,
+                    depth=depth,
+                    num_heads=num_heads,
+                    dropout=dropout,
+                    kda_ratio=kda_ratio,
+                    learn_ratio=learn_ratio,
+                    kda_num_scales=kda_num_scales,
+                    kda_use_learned_init=kda_use_learned_init,
+                    kda_use_residual=kda_use_residual,
+                    kda_use_adaptive_gates=kda_use_adaptive_gates,
+                    mla_use_rope=mla_use_rope,
+                    mla_sparse_pattern=mla_sparse_pattern,
+                    mla_local_window=mla_local_window,
+                    mla_global_stride=mla_global_stride,
+                ).to(device)
+            else:
+                reference_model = KimiLinearTransformer(
+                    vocab_size=tokenizer.vocab_size,
+                    block_size=block_size,
+                    embed_dim=embed_dim,
+                    depth=depth,
+                    num_heads=num_heads,
+                    dropout=dropout,
+                    kda_ratio=kda_ratio,
+                ).to(device)
         else:
             reference_model = TinyShakespeareTransformer(
                 vocab_size=tokenizer.vocab_size,
@@ -529,7 +810,9 @@ def train_run(output_dir: str,
             loss_str += f" | grpo={grpo_loss:.4f} | reward={grpo_rew:.4f}±{grpo_rew_std:.4f}"
         
         if step % eval_interval == 0:
-            val_loss = evaluate(model, get_batch, val_ids, batch_size, device, iters=50)
+            val_loss = evaluate(model, get_batch, val_ids, batch_size, device, iters=50,
+                               use_multi_tokenization=use_multi_tokenization_mode,
+                               multi_token_steps=multi_token_steps)
             is_best = val_loss < (best_val - min_delta)
             if is_best:
                 improvement = best_val - val_loss
@@ -605,11 +888,12 @@ def train_run(output_dir: str,
         return None
 
     log = train_loop(
-        model, get_batch, train_ids, batch_size, device, muon, adamw, max_steps=max_steps,
-        eval_cb=eval_cb, eval_interval=eval_interval, grpo_trainer=grpo_trainer, use_grpo=use_grpo,
-        grpo_interval=grpo_interval, grpo_weight=grpo_weight, tokenizer=tokenizer,
-        grpo_metrics=metrics_list, use_multi_token=use_multi_token,
-        multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length
+        model, get_batch, train_ids, batch_size, device,
+        muon, adamw, max_steps, eval_cb, eval_interval,
+        grpo_trainer, use_grpo, grpo_interval, grpo_weight,
+        tokenizer, metrics_list, use_multi_token,
+        multi_token_steps, grpo_generation_length,
+        use_multi_tokenization=use_multi_tokenization_mode
     )
     print(f"\n[Train] Training complete! Best val loss: {best_val:.4f}\n")
     

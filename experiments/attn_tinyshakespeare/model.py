@@ -84,13 +84,13 @@ class TinyShakespeareTransformer(nn.Module):
             nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(self, idx: torch.Tensor, targets: Optional[torch.Tensor] = None, 
-                multi_token: bool = False, prediction_steps: Optional[List[int]] = None):
+                multi_token: bool = True, prediction_steps: Optional[List[int]] = None):
         """
         Args:
             idx: [B, T] input sequence
             targets: [B, T] target sequence (for next-token prediction, targets[i] = idx[i+1])
-            multi_token: If True, compute loss at multiple future positions
-            prediction_steps: List of offsets [1, 2, 4, 8, ...] for multi-token prediction
+            multi_token: If True, compute loss at multiple future positions (default: True, always enabled)
+            prediction_steps: List of offsets [1, 2, 4, 8, ...] (default: [1, 2, 4, 8])
         """
         # idx: [B, T]
         B, T = idx.size()
@@ -107,6 +107,10 @@ class TinyShakespeareTransformer(nn.Module):
 
         loss = None
         if targets is not None:
+            # Multi-token prediction is always enabled (permanent feature)
+            if prediction_steps is None:
+                prediction_steps = [1, 2, 4, 8]  # Default steps
+            
             if multi_token and prediction_steps:
                 # Multi-token prediction: predict tokens at multiple future positions
                 # For step=k: at position t, predict token at position t+k
