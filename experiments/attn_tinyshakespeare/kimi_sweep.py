@@ -14,7 +14,11 @@ from .train import train_run
 
 @dataclass
 class KimiSweepSpace:
-    """Conservative search space for Kimi Linear hyperparameters."""
+    """Optimized search space for Kimi Linear hyperparameters - tuned for RTX 4090 (24GB VRAM).
+    
+    Maximizes GPU utilization while staying within memory limits. KDA attention is more
+    memory-efficient than standard attention, allowing larger models.
+    """
     # Learning rate (log scale)
     lr_low: float = 1e-4
     lr_high: float = 1e-3
@@ -26,20 +30,25 @@ class KimiSweepSpace:
     # KDA:MLA ratio - the key hybrid parameter to search
     kda_ratio_options: tuple = (1, 2, 3, 4, 5, 6)  # 1:1 to 6:1 KDA:MLA
     
-    # Batch size (discrete, conservative)
-    batch_size_options: tuple = (8, 12, 16)
+    # Batch size (balanced for 4090 - maximizes utilization without OOM)
+    # Memory scales with batch_size, so we cap at reasonable values
+    batch_size_options: tuple = (32, 48, 64, 96, 128)
     
-    # Block size (conservative for memory)
-    block_size_options: tuple = (96, 128, 160)
+    # Block size (sequence length) - balanced for 4090
+    # KDA has linear complexity but still needs state matrices per head
+    block_size_options: tuple = (256, 320, 384, 512)
     
-    # Embed dim (conservative)
-    embed_dim_options: tuple = (128, 160, 192)
+    # Embed dim (balanced for 4090)
+    # Larger embed_dim = more parameters but also more memory per head
+    embed_dim_options: tuple = (256, 320, 384)
     
-    # Depth (conservative)
-    depth_options: tuple = (4, 5, 6)
+    # Depth (balanced for 4090)
+    # More layers = more memory but better capacity
+    depth_options: tuple = (6, 8, 10)
     
     # Heads (must divide embed_dim)
-    heads_options: tuple = (4, 6, 8)
+    # More heads = more state matrices in KDA
+    heads_options: tuple = (8, 12)
 
 
 def encode(params: Dict, space: KimiSweepSpace) -> torch.Tensor:
@@ -147,7 +156,8 @@ def run_kimi_sweep(
     """
     Run Bayesian Optimization sweep for Kimi Linear architecture.
     
-    Conservative memory settings to prevent OOM.
+    Optimized for RTX 4090 (24GB VRAM) to maximize GPU utilization.
+    Uses larger batch sizes, longer sequences, and bigger models than conservative settings.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     space = KimiSweepSpace()
@@ -207,7 +217,7 @@ def run_kimi_sweep(
                 grpo_weight=grpo_weight,
                 grpo_interval=grpo_interval,
                 grpo_metrics=grpo_metrics,
-                grpo_generation_length=min(16, params["block_size"] // 8),  # Conservative
+                grpo_generation_length=min(64, params["block_size"] // 4),  # Optimized for larger models
                 early_stopping_patience=early_stopping_patience,
                 wandb_project=wandb_project,
                 wandb_run_name=run_name,
@@ -221,8 +231,32 @@ def run_kimi_sweep(
             print(f"[Kimi Sweep] Trial {i+1} result: val_loss={score:.4f}")
         except Exception as e:
             print(f"[Kimi Sweep] Trial {i+1} failed: {e}")
+            # Clear CUDA cache on OOM to prevent cascading failures
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             # Use high penalty for failed trials
-            X.append(encode(params, space))
+            # Move encode to CPU if CUDA is OOM
+            try:
+                encoded = encode(params, space)
+                X.append(encoded)
+            except RuntimeError:
+                # Fallback: encode on CPU then move to target device
+                # Temporarily change device to CPU for encoding
+                original_device = device
+                device_cpu = torch.device("cpu")
+                # Create a temporary space that uses CPU
+                encoded_cpu = torch.tensor([
+                    float((torch.log(torch.tensor(params["lr"])) - torch.log(torch.tensor(space.lr_low))) / 
+                          (torch.log(torch.tensor(space.lr_high)) - torch.log(torch.tensor(space.lr_low)))),
+                    float((params["dropout"] - space.dropout_low) / (space.dropout_high - space.dropout_low)),
+                    float(space.kda_ratio_options.index(params["kda_ratio"]) / (len(space.kda_ratio_options) - 1) if len(space.kda_ratio_options) > 1 else 0.0),
+                    float(space.batch_size_options.index(params["batch_size"]) / (len(space.batch_size_options) - 1) if len(space.batch_size_options) > 1 else 0.0),
+                    float(space.block_size_options.index(params["block_size"]) / (len(space.block_size_options) - 1) if len(space.block_size_options) > 1 else 0.0),
+                    float(space.embed_dim_options.index(params["embed_dim"]) / (len(space.embed_dim_options) - 1) if len(space.embed_dim_options) > 1 else 0.0),
+                    float(space.depth_options.index(params["depth"]) / (len(space.depth_options) - 1) if len(space.depth_options) > 1 else 0.0),
+                    float(space.heads_options.index(params["num_heads"]) / (len(space.heads_options) - 1) if len(space.heads_options) > 1 else 0.0),
+                ], device=device_cpu, dtype=torch.float32)
+                X.append(encoded_cpu.to(original_device) if original_device.type == "cuda" else encoded_cpu)
             y.append(torch.tensor(100.0, device=device))  # High penalty
     
     X = torch.stack(X, dim=0)
@@ -272,7 +306,7 @@ def run_kimi_sweep(
                 grpo_weight=grpo_weight,
                 grpo_interval=grpo_interval,
                 grpo_metrics=grpo_metrics,
-                grpo_generation_length=min(16, params["block_size"] // 8),  # Conservative
+                grpo_generation_length=min(64, params["block_size"] // 4),  # Optimized for larger models
                 early_stopping_patience=early_stopping_patience,
                 wandb_project=wandb_project,
                 wandb_run_name=run_name,
@@ -289,8 +323,30 @@ def run_kimi_sweep(
                 print(f"[Kimi Sweep] New best found! val_loss={best_so_far:.4f}")
         except Exception as e:
             print(f"[Kimi Sweep] Iteration {it+1} failed: {e}")
+            # Clear CUDA cache on OOM to prevent cascading failures
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             # High penalty for failed trials
-            X = torch.cat([X, encode(params, space).unsqueeze(0)], dim=0)
+            # Move encode to CPU if CUDA is OOM
+            try:
+                encoded = encode(params, space).unsqueeze(0)
+            except RuntimeError:
+                # Fallback: encode on CPU then move to target device
+                device_cpu = torch.device("cpu")
+                # Manually encode on CPU
+                encoded_cpu = torch.tensor([
+                    float((torch.log(torch.tensor(params["lr"])) - torch.log(torch.tensor(space.lr_low))) / 
+                          (torch.log(torch.tensor(space.lr_high)) - torch.log(torch.tensor(space.lr_low)))),
+                    float((params["dropout"] - space.dropout_low) / (space.dropout_high - space.dropout_low)),
+                    float(space.kda_ratio_options.index(params["kda_ratio"]) / (len(space.kda_ratio_options) - 1) if len(space.kda_ratio_options) > 1 else 0.0),
+                    float(space.batch_size_options.index(params["batch_size"]) / (len(space.batch_size_options) - 1) if len(space.batch_size_options) > 1 else 0.0),
+                    float(space.block_size_options.index(params["block_size"]) / (len(space.block_size_options) - 1) if len(space.block_size_options) > 1 else 0.0),
+                    float(space.embed_dim_options.index(params["embed_dim"]) / (len(space.embed_dim_options) - 1) if len(space.embed_dim_options) > 1 else 0.0),
+                    float(space.depth_options.index(params["depth"]) / (len(space.depth_options) - 1) if len(space.depth_options) > 1 else 0.0),
+                    float(space.heads_options.index(params["num_heads"]) / (len(space.heads_options) - 1) if len(space.heads_options) > 1 else 0.0),
+                ], device=device_cpu, dtype=torch.float32).unsqueeze(0)
+                encoded = encoded_cpu.to(device) if device.type == "cuda" else encoded_cpu
+            X = torch.cat([X, encoded], dim=0)
             y = torch.cat([y, torch.tensor([100.0], device=device)], dim=0)
     
     idx = int(y.argmin().item())

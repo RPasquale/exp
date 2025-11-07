@@ -26,6 +26,7 @@ from .reward_metrics import (
     create_length_reward_fn, create_diversity_reward_fn, create_distinct_n_reward_fn,
     create_meteor_reward_fn, create_cider_reward_fn
 )
+from .judge_critic import GenerativeJudgeCriticSystem
 
 
 def get_device() -> torch.device:
@@ -50,7 +51,9 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
                use_grpo: bool = False, grpo_interval: int = 5, grpo_weight: float = 0.5,
                tokenizer=None, grpo_metrics: Optional[Sequence[str]] = None,
                use_multi_token: bool = True, multi_token_steps: Optional[List[int]] = None,
-               grpo_generation_length: Optional[int] = None):
+               grpo_generation_length: Optional[int] = None,
+               use_generative_judge: bool = False, judge_critic_system: Optional[GenerativeJudgeCriticSystem] = None,
+               critic_principles: Optional[Sequence[str]] = None, generative_judge_weight: float = 0.3):
     """
     Training loop with optional GRPO updates.
     
@@ -249,6 +252,92 @@ def train_loop(model: nn.Module, get_batch, train_ids: torch.Tensor, batch_size:
                         aggregated_reward_std += per_metric_weight * grpo_stats["reward_std"]
                     tracked_rewards += 1
                 
+                # GENERATIVE JUDGE-CRITIC PIPELINE
+                # After standard GRPO, we add the judge-critic iterative refinement
+                if use_generative_judge and judge_critic_system is not None:
+                    try:
+                        # Use the best rewards to select which metric to use for judge
+                        best_metric = metrics_to_use[0] if metrics_to_use else "logprob"
+                        if best_metric in all_rewards:
+                            best_rewards = all_rewards[best_metric]
+                        elif len(all_rewards) > 0:
+                            best_rewards = list(all_rewards.values())[0]
+                        else:
+                            # Fallback: use default rewards from logprobs
+                            B, M = all_generated.size(0), all_generated.size(1)
+                            best_rewards = torch.ones(B, M, device=x.device, dtype=torch.float32) * 0.5
+                    
+                        # Process through judge-critic system
+                        judge_results = judge_critic_system.process_candidates(
+                            x, all_generated, best_rewards
+                        )
+                        
+                        # Extract components
+                        judgement = judge_results["judgement"]
+                        judgement_reward = judge_results["judgement_reward"]
+                        critiques = judge_results["critiques"]
+                        cot_text = judge_results["cot_text"]
+                        final_generated = judge_results["final_generated"]  # [B, T_gen]
+                        
+                        # Compute critic-based rewards for policy gradient update
+                        # Each critique provides a reward signal
+                        B, M = all_generated.size(0), all_generated.size(1)
+                        critic_rewards = torch.zeros(B, M, device=x.device, dtype=torch.float32)
+                        
+                        for b in range(min(B, 1)):  # Process first batch item for efficiency
+                            # Get critiques for best candidate
+                            critique_scores = [score for _, (_, score) in critiques.items()]
+                            avg_critique_score = sum(critique_scores) / len(critique_scores) if critique_scores else 0.0
+                            
+                            # Apply critique-based rewards to all candidates
+                            # Candidates similar to final_generated get higher reward
+                            for m in range(M):
+                                candidate = all_generated[b, m].to(x.device)
+                                # Simple similarity: use model's logprob of candidate
+                                # In practice, could use more sophisticated similarity metrics
+                                with torch.no_grad():
+                                    full_seq = torch.cat([x[b:b+1], candidate.unsqueeze(0)], dim=1)
+                                    max_ctx = getattr(model, "block_size", full_seq.size(1))
+                                    if full_seq.size(1) > max_ctx:
+                                        full_seq = full_seq[:, -max_ctx:]
+                                    logits, _ = model(full_seq, None)
+                                    log_probs = torch.log_softmax(logits[:, -candidate.size(0):, :], dim=-1)
+                                    candidate_logprob = log_probs.mean().item()
+                                
+                                # Combine critique score with candidate quality
+                                critic_reward = avg_critique_score * 0.5 + candidate_logprob * 0.5
+                                critic_rewards[b, m] = critic_reward
+                        
+                        # Replicate first batch item rewards to all if batch size > 1
+                        if B > 1:
+                            for b in range(1, B):
+                                critic_rewards[b] = critic_rewards[0]
+                        
+                        # Compute GRPO loss with critic rewards
+                        critic_grpo_loss, critic_stats = grpo_trainer.compute_loss_from_candidates(
+                            x, all_generated, all_logprobs_cur, all_logprobs_ref, critic_rewards
+                        )
+                        
+                        # Add critic-based GRPO loss
+                        total_loss = total_loss + generative_judge_weight * critic_grpo_loss
+                        loss_components["judge_critic_grpo_loss"] = float(critic_grpo_loss.detach().item())
+                        loss_components["judgement_reward"] = judgement_reward
+                        loss_components["num_critiques"] = len(critiques)
+                        
+                        # Log critique scores
+                        for principle, (critique_text, critique_score) in critiques.items():
+                            loss_components[f"critique_{principle}_score"] = critique_score
+                        
+                        if step % (grpo_interval * 5) == 0:  # Print occasionally
+                            print(f"[Judge-Critic] Step {step}: Judgement reward={judgement_reward:.4f}, "
+                                  f"Critiques={len(critiques)}, CoT length={len(cot_text)}")
+                    
+                    except Exception as e:
+                        print(f"[Train] Judge-Critic step failed at step {step}: {e}")
+                        import traceback
+                        traceback.print_exc()
+                        loss_components["judge_critic_error"] = str(e)
+                
                 # Clear cache after GRPO
                 if hasattr(torch, 'mps') and torch.backends.mps.is_available():
                     torch.mps.empty_cache()
@@ -350,7 +439,10 @@ def train_run(output_dir: str,
               device: Optional[torch.device] = None,
               wandb_project: Optional[str] = None,
               wandb_run_name: Optional[str] = None,
-              wandb_config: Optional[Dict] = None) -> Dict[str, float]:
+              wandb_config: Optional[Dict] = None,
+              use_generative_judge: bool = False,  # Enable generative judge-critic system
+              critic_principles: Optional[Sequence[str]] = None,  # Principles for critic (default: coherence, creativity, structure, relevance, quality)
+              generative_judge_weight: float = 0.3) -> Dict[str, float]:
     if device is None:
         device = get_device()
     else:
@@ -383,6 +475,9 @@ def train_run(output_dir: str,
         print(f"[Train] GRPO metrics: {metrics_display}")
         if grpo_generation_length is not None:
             print(f"[Train] GRPO generation length cap: {grpo_generation_length}")
+    if use_generative_judge:
+        principles_display = ", ".join(critic_principles) if critic_principles else "default"
+        print(f"[Train] Generative Judge-Critic: enabled with principles {principles_display}, weight={generative_judge_weight:.2f}")
     if use_multi_token:
         steps = multi_token_steps or [1, 2, 4, 8]
         print(f"[Train] Multi-token prediction: enabled with steps {steps}")
@@ -478,6 +573,15 @@ def train_run(output_dir: str,
         grpo_trainer = GRPOTrainerLM(model, reference_model, grpo_cfg, muon, adamw)
         print(f"[Train] GRPO trainer initialized with M={grpo_group_M} candidates per input")
     
+    # Setup judge-critic system if enabled
+    judge_critic_system = None
+    if use_generative_judge:
+        judge_critic_system = GenerativeJudgeCriticSystem(
+            model, tokenizer, device, 
+            principles=list(critic_principles) if critic_principles else None
+        )
+        print(f"[Train] Judge-Critic system initialized")
+    
     print(f"[Train] Starting training loop...\n")
     
     # Initialize WandB if requested
@@ -551,7 +655,7 @@ def train_run(output_dir: str,
                     "step": step,
                     "val_loss": val_loss,
                 }, os.path.join(output_dir, "best.pt"))
-                print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} (NEW BEST! ↓{improvement:.4f})")
+                print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} (NEW BEST! -{improvement:.4f})")
             else:
                 steps_since_improvement += 1
                 print(f"[Train] Step {step:5d}/{max_steps} | {loss_str} | val_loss={val_loss:.4f} (best: {best_val:.4f}, no improvement: {steps_since_improvement})")
@@ -609,7 +713,9 @@ def train_run(output_dir: str,
         eval_cb=eval_cb, eval_interval=eval_interval, grpo_trainer=grpo_trainer, use_grpo=use_grpo,
         grpo_interval=grpo_interval, grpo_weight=grpo_weight, tokenizer=tokenizer,
         grpo_metrics=metrics_list, use_multi_token=use_multi_token,
-        multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length
+        multi_token_steps=multi_token_steps, grpo_generation_length=grpo_generation_length,
+        use_generative_judge=use_generative_judge, judge_critic_system=judge_critic_system,
+        critic_principles=critic_principles, generative_judge_weight=generative_judge_weight
     )
     print(f"\n[Train] Training complete! Best val loss: {best_val:.4f}\n")
     

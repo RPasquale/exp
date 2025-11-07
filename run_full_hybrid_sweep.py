@@ -156,9 +156,9 @@ def main():
         char_kda = results['char']['config'].get('kda_ratio')
         subword_kda = results['subword']['config'].get('kda_ratio')
         if char_kda == subword_kda:
-            print(f"\n✓ Same optimal KDA:MLA ratio ({char_kda}:1) for both tokenizations!")
+            print(f"\n[OK] Same optimal KDA:MLA ratio ({char_kda}:1) for both tokenizations!")
         else:
-            print(f"\n⚠ Different optimal KDA:MLA ratios:")
+            print(f"\n[WARN] Different optimal KDA:MLA ratios:")
             print(f"  Character-level: {char_kda}:1")
             print(f"  Subword: {subword_kda}:1")
     

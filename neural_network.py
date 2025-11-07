@@ -11,7 +11,7 @@ from experiments.attn_tinyshakespeare.mixture_training import (
 
 def main():
     parser = argparse.ArgumentParser(description="Train Transformer on Tiny Shakespeare with Muon optimizer")
-    parser.add_argument("--out", type=str, default="/Users/robbiepasquale/dev/exp/experiments/attn_tinyshakespeare/run")
+    parser.add_argument("--out", type=str, default="experiments/attn_tinyshakespeare/run")
     parser.add_argument("--block_size", type=int, default=256)
     parser.add_argument("--embed_dim", type=int, default=256)
     parser.add_argument("--depth", type=int, default=6)
@@ -51,6 +51,13 @@ def main():
     parser.add_argument("--subword_model", type=str, default="gpt2",
                        choices=["gpt2", "cl100k_base", "p50k_base"],
                        help="Subword tokenizer model (gpt2=50k vocab, cl100k_base=100k vocab)")
+    parser.add_argument("--use_generative_judge", action="store_true",
+                       help="Enable generative judge-critic system with iterative feedback")
+    parser.add_argument("--critic_principles", type=str, nargs="+",
+                       default=["coherence", "creativity", "structure", "relevance", "quality"],
+                       help="Principles for critic evaluation")
+    parser.add_argument("--generative_judge_weight", type=float, default=0.3,
+                       help="Weight for critic-based GRPO loss (0.0-1.0)")
     args = parser.parse_args()
 
     print(f"\n{'#'*60}")
@@ -83,7 +90,9 @@ def main():
                            grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
                            grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
                            use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio,
-                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model)
+                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model,
+                           use_generative_judge=args.use_generative_judge, critic_principles=args.critic_principles,
+                           generative_judge_weight=args.generative_judge_weight)
     else:
         print("[Main] Running single training run\n")
         result = train_run(args.out, block_size=args.block_size, embed_dim=args.embed_dim, depth=args.depth,
@@ -94,7 +103,9 @@ def main():
                            grpo_group_M=args.grpo_M, grpo_beta_kl=args.grpo_beta_kl,
                            grpo_metrics=args.grpo_metrics, grpo_generation_length=args.grpo_generation_length,
                            use_kimi_linear=args.use_kimi_linear, kda_ratio=args.kda_ratio,
-                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model)
+                           use_subword_tokenization=args.use_subword, subword_model=args.subword_model,
+                           use_generative_judge=args.use_generative_judge, critic_principles=args.critic_principles,
+                           generative_judge_weight=args.generative_judge_weight)
 
     log = result.get("log", [])
     plot_path = os.path.join(args.out, "plots", "loss.png")

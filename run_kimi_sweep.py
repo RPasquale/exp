@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Run Bayesian Optimization sweep for Kimi Linear architecture with WandB logging.
-Conservative memory settings to prevent OOM.
+Optimized for RTX 4090 (24GB VRAM) to maximize GPU utilization.
 """
 
 import os
@@ -12,7 +12,7 @@ from experiments.attn_tinyshakespeare.kimi_sweep import run_kimi_sweep
 
 def main():
     parser = argparse.ArgumentParser(description="Kimi Linear Bayesian Optimization Sweep")
-    parser.add_argument("--out", type=str, default="/Users/robbiepasquale/dev/exp/experiments/attn_tinyshakespeare/run",
+    parser.add_argument("--out", type=str, default="experiments/attn_tinyshakespeare/kimi_sweep",
                        help="Output directory")
     parser.add_argument("--wandb_project", type=str, default="kimi-linear-sweep",
                        help="WandB project name")
